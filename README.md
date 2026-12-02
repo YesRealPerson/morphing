@@ -1,7 +1,12 @@
-# AI Usage
-Claude made this readme and the pose runners because all it does is run the model and run a UI so I can click points to generate vectors around the head
+# Acknowledgement
+We implemented the core morphing pipeline steps by hand and used AI to link them together into the comprehensive pipeline and optimize them. 
 
-morphing code in morph.ipynb is human besides debugging and speed optimizations
+# Morphing
+
+Feature-based morphing of images and videos of people.
+
+- **Video morph pipeline**: finds the moment where two videos of a person match in pose and in-frame position. It then morphs one into the other with rigid moving-least-squares (MLS) warping on line segments, using pose keypoints from Sapiens.
+- **Earlier work, in [old/](old/)**: Beier–Neely image morphing (`old/morph.ipynb`), with feature lines from `old/face_lines.py`; rigid MLS with points and line segments (`old/rigidmlspoint.ipynb`, `old/rigidmlslines.ipynb`, after Schaefer et al. 2006, [resources/mls.pdf](resources/mls.pdf)); and the development notebooks for the video pipeline. See [Earlier work](#earlier-work-old).
 
 ## Install
 
@@ -11,111 +16,216 @@ python -m venv .venv
 pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu128
 ```
 
-The `--extra-index-url` gets the CUDA build of PyTorch. Remove it for CPU pytorch
+The `--extra-index-url` installs the CUDA build of PyTorch; leave it out for CPU-only PyTorch. Model checkpoints download from Hugging Face on first use and are cached after that. A GPU is strongly recommended: pose estimation runs on every frame.
 
-# Running morphing
-Assuming you've made the appropriate json files, load them into python with something like the following code.
-```
-norton = open("./examples/lines2/norton_lines.json", 'r')
-pitt = open("./examples/lines2/pitt_lines.json", 'r')
-norton = json.load(norton)
-pitt = json.load(pitt)
-nortonimg = cv2.cvtColor(cv2.imread(norton["image"]), cv2.COLOR_BGR2RGB)
-pittimg = cv2.cvtColor(cv2.imread(pitt["image"]), cv2.COLOR_BGR2RGB)
-```
-Then call morph with the desired `t` parameter.
-```
-frame = morph(nortonimg, norton["lines"], pittimg, pitt["lines"], t=0.5)
-```
-Do this over a loop to generate a video or something<br/>
-<img src="./example1.gif"><br/>
-<img src="./example2.gif"><br/>
-# Running pose generation (Claude)
+## Video morph pipeline
 
 ```
-python sapiens_pose.py <file.jpg> --model 0.3b-coco
+video A, video B
+  -> 1. pose      video_pose.py      Sapiens keypoints for every frame (cached in cache/)
+  -> 2. matching  pose_matching.py   ranked fits -> outputs/<A>__<B>/matches.json
+  -> 3. morph     mls_morph.py       rigid line MLS morph at a fit, or a composite over the top fits
 ```
 
-## Arguments
+### Quick start: notebook
 
-| Argument | Default | Description |
+Open [pipeline.ipynb](pipeline.ipynb), set `VIDEO_A_PATH` and `VIDEO_B_PATH` in the first code cell (for example `video/IMG_5627.MOV` and `video/IMG_5629.MOV`), and run all cells. The settings in that cell cover the main options; every other option is a field of the config dataclasses listed below.
+
+### Quick start: command line
+
+```
+python video_pose.py   video/IMG_5627.MOV video/IMG_5629.MOV --overlay
+python pose_matching.py video/IMG_5627.MOV video/IMG_5629.MOV
+python mls_morph.py    video/IMG_5627.MOV video/IMG_5629.MOV --rank 1
+python mls_morph.py    video/IMG_5627.MOV video/IMG_5629.MOV --composite 5
+```
+
+Each step runs the earlier steps' work it needs. Poses come from the cache when present, so running `pose_matching.py` alone is enough before `mls_morph.py`. Run any script with `--help` for its options.
+
+### Step 1: Pose (`video_pose.py`)
+
+Each frame goes through a Faster R-CNN person detector, which keeps the largest person, and then the Sapiens Goliath pose model (308 keypoints). Results are cached as `cache/<video>_<hash>_sapiens<size>_s<stride>.npz`, with the following arrays:
+
+| Array | Contents |
+|---|---|
+| `frame_ids` | Index of each processed frame. |
+| `keypoints` | `(N, 308, 2)`, in frame pixels. |
+| `scores` | Keypoint confidence. |
+| `found` | Whether a person was detected in that frame. |
+
+The hash covers the file's path, size and modification time, so editing a video invalidates its cache.
+
+Settings are in `PoseConfig`:
+
+| Setting | Default | Meaning |
 |---|---|---|
-| `inputs` | (required) | One or more image files and/or folders. Folders are scanned for `.jpg .jpeg .png .bmp .webp .tif .tiff`; subfolders are not searched. |
-| `--model` | `1b-goliath` | Checkpoint to download from Hugging Face; see [Models](#models). It is cached after the first download. |
-| `--checkpoint` | none | Path to a local `.pt2` checkpoint. Overrides `--model`. Files with `_torchscript` in the name are loaded as TorchScript; other files are loaded with `torch.export`, which is meant for the bfloat16 exports. |
-| `--out` | `pose_out` | Output folder. Created if it doesn't exist. |
-| `--device` | `cuda` if available, else `cpu` | Device for the pose model and the detector, e.g. `cuda`, `cuda:1`, `cpu`. |
-| `--bbox X1 Y1 X2 Y2` | none | Bound detections to a bounding box. |
-| `--det-thr` | `0.5` | Minimum detector confidence to count a box as a person. |
-| `--max-people` | `0` | Keep only the N largest people per image. `0` keeps everyone. |
-| `--kpt-thr` | `0.3` | Minimum keypoint score to draw in the visualization. The JSON always contains every keypoint, whatever its score. |
-| `--batch-size` | `4` | Person crops per forward pass. Lower it if you run out of GPU memory. |
-| `--no-vis` | off | Skip writing the `_pose.png` visualization. |
+| `model_size` | `"0.3b"` | Sapiens size: `0.3b`, `0.6b`, `1b` or `2b`. |
+| `precision` | `"fp32"` | `fp16`/`bf16` are faster on GPU. |
+| `frame_stride` | `1` | Process every Nth frame. `2` halves the time on long videos. |
+| `force_recompute` | `False` | Ignore the cache. |
 
-If the detector finds nobody, the whole image is used as one person.
+### Step 2: Matching (`pose_matching.py`)
 
-## Models
+The distance between frame *i* of A and frame *j* of B is the sum of these terms:
 
-| `--model` | Keypoints | Notes |
-|---|---|---|
-| `0.3b-goliath`, `0.6b-goliath`, `1b-goliath` | 308 | Body, hands, feet and dense face (eyebrows, eyelids, irises, nose, lips, ears). |
-| `0.3b-coco`, `0.6b-coco`, `1b-coco`, `2b-coco` | 17 | Standard COCO body keypoints. |
-| `0.3b-wholebody`, `0.6b-wholebody`, `1b-wholebody`, `2b-wholebody` | 133 | Body, feet, 68 face points, and hands. |
+- **Pose:** the RMS distance between the body keypoints that are confident in both frames. Each pose is first normalized to the hip midpoint (translation) and the torso length (scale).
+- **Position:** `position_weight` × the distance between the two hip midpoints, as fractions of the frame, plus `scale_weight` × |log of the subject size ratio|. This makes a good fit also need the person in about the same place and size in the frame.
+- **Velocity** (optional, `use_velocity`): the same RMS distance on pose velocities.
 
-## Output
-
-For each input image `<name>`, the output folder gets:
-
-- `<name>.json`: the results.
-- `<name>_pose.png`: the image with keypoints and skeleton drawn on it, plus detector boxes when the detector was used.
-
-JSON layout:
+A **sequence fit** is the mean distance over `num_frame_seq` consecutive frames of A and B at the same speed. The best fits, each at least a sequence length apart, are written to `outputs/<A>__<B>/matches.json`:
 
 ```json
 {
-  "image": "images/face.jpg",
-  "width": 640,
-  "height": 480,
-  "checkpoint": "sapiens_1b_goliath_best_goliath_AP_639_torchscript.pt2",
-  "keypoint_names": ["nose", "left_eye", "..."],
-  "instances": [
-    {
-      "bbox": [x1, y1, x2, y2],
-      "keypoints": [[x, y], "..."],
-      "keypoint_scores": [0.92, "..."]
-    }
-  ]
+  "video_a": "video/IMG_5627.MOV", "video_b": "video/IMG_5629.MOV", "fps_a": 30.0, "fps_b": 30.0,
+  "settings": {"model_size": "0.3b", "frame_stride": 1, "num_frame_seq": 10, "position_weight": 0.5, "...": "..."},
+  "sequence_matches": [
+    {"rank": 1, "start_a": {"frame": 51, "time": 1.7}, "end_a": {"frame": 60, "time": 2.0},
+     "start_b": {"frame": 39, "time": 1.3}, "end_b": {"frame": 48, "time": 1.6}, "num_frames": 10,
+     "distance": 0.1797, "pose_distance": 0.11686, "position_distance": 0.12568}
+  ],
+  "frame_matches": [{"rank": 1, "a": {"frame": 58, "time": 1.9333}, "b": {"frame": 46, "time": 1.5333},
+                     "distance": 0.15062, "pose_distance": 0.09176, "position_distance": 0.11772}]
 }
 ```
 
-`keypoints[i]` is in original-image pixel coordinates and matches `keypoint_names[i]`. Scores are raw heatmap peaks, roughly 0 to 1. Keypoint names and skeleton links for each model family are in [sapiens_keypoints.py](sapiens_keypoints.py).
+### Step 3: Morph (`mls_morph.py`)
 
-# Face line annotation (Claude)
+The morph blends A's frames `a0 … a0+n-1` into B's frames `b0 … b0+n-1`, where `n` is the matched sequence plus 2 frames. Each blend frame *k* has a dissolve weight `t = k/(n-1)` and goes through these steps:
 
-`face_lines.py` gets the 68 face keypoints from a COCO-WholeBody model, then asks you to click points along both ears and the hair outline. It saves matching feature lines for each image.
+1. **Line handles:** the skeleton bones from the keypoints in A and in B. With `seg_handles` set, segmentation handles are added too (see below).
+2. **Warp:** both frames are warped with rigid line MLS onto in-between handles `(1-g)·lines_A + g·lines_B`. With `geom_ramp = 1`, `g` follows `t`: at the first frame B is warped onto A's pose, at 50% both are at the average pose, and at the end A is warped onto B's.
+3. **Dissolve:** the two warped frames are cross-dissolved with `t`.
+
+With `output = "full"` (the default), the morph is computed on a crop around the subject. The subject's alpha comes from Sapiens body-part segmentation. The morphed subject is then pasted, with a feathered edge, onto a background dissolved between the two videos, at a position and size interpolated between A's and B's.
+
+Main settings are in `MorphConfig`:
+
+| Setting | Default | Options |
+|---|---|---|
+| `output` | `"full"` | `"full"`: whole frames. `"center"`: a `center_crop_size` crop that follows the subject, so they stay put in the frame. `"crop"`: the subject crop only. |
+| `seg_handles` | `"none"` | `"none"`: skeleton keypoints only. `"outline"`: extra handles along the silhouette outline. `"rays"`: handles where rays out from the bones hit the segmentation edge. `"both"`. |
+| `use_arm_layers` | `False` | Cut out each forearm and hand and warp it as a separate layer over the body. This avoids the torn, doubled hand you get when a hand slides across the body. |
+| `background_mode` | `"inpaint"` | `"inpaint"`: each frame with the subject inpainted; works with a moving camera. `"plate"`: a clean background plate (median over time) plus a shadow alpha; cleaner with a tripod. |
+| `align_cameras` | `False` | `"plate"` only: align A's and B's framing on a fitted horizon or baseboard line. |
+| `seg_box_padding` | `2.5` | Context around the subject given to the segmentation model. Below about 2, patterned clothing tends to get labelled background. |
+| `overlap` | `None` | Blend length in processed frames. `None` is the sequence length + 2. |
+| `mls_step` | `4` | MLS grid spacing in pixels. `1` is exact but about 16× slower. |
+
+**Outline handles** split the silhouette outline at anchors that exist in both videos:
+- head top, shoulders, hands, hips and feet;
+- elbows and knees on both their inner and outer sides.
+
+Each arc between anchors is resampled to the same number of points in A and B, and consecutive points become line handles. Arcs that are missing too often, or whose lengths differ too much between A and B, are skipped.
+
+**Composite** (`make_composite`, or `--composite N`): one video that goes back and forth between the clips. The valid fits among the top *N* are taken in rank order, alternating direction: the 1st morphs A→B, the 2nd B→A, and so on. Each has `context_sec` of the source before the morph and of the target after it. A fit is skipped if it starts within `min_gap_sec` (1 s) of a fit already used, or if fewer than 95% of the skeleton bones are reliable in it.
+
+### Outputs (`outputs/<A>__<B>/`)
+
+| File | Made by |
+|---|---|
+| `matches.json` | Step 2. |
+| `rank<r>_mls_morph.mp4` | Step 3: A, then the morph at fit *r*, then B. Frames are tagged `A` / `MLS` / `B`. |
+| `rank<r>_mls_warps.mp4` | Step 3 with `--warps`: the two warped frames side by side, with the in-between handles drawn. |
+| `composite_mls_morph.mp4` | Composite; each morph is tagged `#rank A->B` or `#rank B->A`. |
+
+### Code layout
+
+| File | Contents |
+|---|---|
+| [video_io.py](video_io.py) | `Video` reader (handles phone rotation metadata) and the H.264 writer. |
+| [video_pose.py](video_pose.py) | Step 1: `PoseConfig`, `PoseEstimator`, `run_pose`, `draw_pose`, keypoint and skeleton definitions. |
+| [pose_matching.py](pose_matching.py) | Step 2: `MatchConfig`, the distance terms, `match_videos`, heatmap plots. |
+| [mls_lines.py](mls_lines.py) | `rigid_mls_lines`: rigid MLS with line segments, using the closed-form integrals of the paper's Appendix B. |
+| [morph_plan.py](morph_plan.py) | `MorphConfig`, `Pair`, transition plans, subject crops, keypoint tracks and the layered warp and dissolve. |
+| [morph_handles.py](morph_handles.py) | Line handles: skeleton, segmentation (outline and rays), fingertips and arm layers. |
+| [morph_scene.py](morph_scene.py) | Backgrounds (inpaint or plate), camera alignment, subject alpha and shadow, and pasting the morphed subject. |
+| [mls_morph.py](mls_morph.py) | Step 3: `morph_fit`, `make_composite`, `render_morph` and figure helpers. |
+| [pipeline.ipynb](pipeline.ipynb) | Runs the three steps on two videos. |
+| [sapiens_seg.py](sapiens_seg.py), [sapiens_seg_classes.py](sapiens_seg_classes.py) | Sapiens body-part segmentation, used by step 3 (also a command-line tool, see below). |
+| [sapiens_pose.py](sapiens_pose.py), [sapiens_keypoints.py](sapiens_keypoints.py) | Pose on images (command-line tool); `sapiens_seg.py` reuses its preprocessing. |
+| [draw_utils.py](draw_utils.py) | Drawing points and lines on images, for checking handles. |
+
+### Tips
+
+- **Choosing footage:** the morph works best with a fixed camera, one full-body subject at a similar size in both videos, and repeated movement (walking, a dance routine, the same sports move). Motion blur and fast spins defeat the segmentation, and limbs crossing in front of the body are hard to morph cleanly.
+- **Broadcast footage with a moving camera:** keep `background_mode = "inpaint"`. Graphics and other people in the frame dissolve with the background.
+- **Long videos:** pose estimation is most of the run time. On a long video, set `frame_stride = 2`; repeated runs reuse the cache.
+
+## Image tools
+
+### Pose on images (`sapiens_pose.py`)
 
 ```
+python sapiens_pose.py <image or folder> --model 1b-goliath --out pose_out
+```
+
+Writes `<name>.json` and `<name>_pose.png` for each image. The JSON holds `keypoint_names` and, for each person, `bbox`, `keypoints` (image pixels) and `keypoint_scores`. Run with `--help` for the detector and model options.
+
+| `--model` | Keypoints |
+|---|---|
+| `0.3b-goliath`, `0.6b-goliath`, `1b-goliath` | 308: body, hands, feet and dense face. |
+| `0.3b-coco` … `2b-coco` | 17 COCO body keypoints. |
+| `0.3b-wholebody` … `2b-wholebody` | 133: body, feet, 68 face points and hands. |
+
+Keypoint names and skeleton links are in [sapiens_keypoints.py](sapiens_keypoints.py).
+
+### Body-part segmentation (`sapiens_seg.py`)
+
+```
+python sapiens_seg.py <image or folder> --model 1b --out seg_out
+```
+
+Writes `<name>_seg.png`, a label map with one of the 28 Goliath classes (listed in [sapiens_seg_classes.py](sapiens_seg_classes.py)), plus `<name>_seg.json` and a visualization. `old/run_sapiens.py` runs pose and segmentation on the same images.
+
+## Earlier work (`old/`)
+
+Earlier work, not needed by the video pipeline:
+
+| File | Contents |
+|---|---|
+| `morph.ipynb`, `face_lines.py`, `examples/` | Beier–Neely image morphing and its feature lines (below). |
+| `rigidmlspoint.ipynb`, `rigidmlslines.ipynb` | Rigid MLS with points and with line segments on the `examples/fullbody` images. |
+| `video_morph.ipynb` | The development notebook the pipeline modules were taken from, with step-by-step explanations and extra previews (jump cuts, fade and dissolve transitions). |
+| `frame_matching.ipynb` | The original frame-matching notebook (it points at an `input/` folder that no longer exists). |
+| `run_sapiens.py` | Pose and segmentation on the same images. |
+| `pose_pairs/`, `*.mp4`, `*.gif` | Earlier results. |
+
+Run the notebooks in `old/` from that folder. The ones that use modules from the repo root add the root to the import path: `rigidmlslines.ipynb`, `video_morph.ipynb`, `face_lines.py` and `run_sapiens.py`. `video_morph.ipynb` also switches to the repo root, for `video/`, `cache/` and `outputs/`.
+
+### Feature lines for image morphing (`old/face_lines.py`)
+
+```
+cd old
 python face_lines.py examples/pitt.jpg examples/norton.jpg --out examples/lines
 ```
 
-- Left-click adds a point; right-click or Backspace removes the last one. Each window moves on once you've placed the requested number of points.
-- Click in the same order on every image. From the second image on, the first image's clicks are shown beside it, numbered, as a guide.
-- Output: `<name>_lines.json` (`lines` is a list of `[[x1, y1], [x2, y2]]`, in the same order for every image, so line *i* matches across images) and `<name>_lines.png`.
+Gets the 68 face keypoints from a COCO-WholeBody model, then asks you to click points along the ears, the hair outline and, optionally, the hairline. It saves `<name>_lines.json` (`lines`: `[[x1, y1], [x2, y2]]` in the same order for every image, so line *i* matches across images) and `<name>_lines.png`.
 
-| Argument | Default | Description |
-|---|---|---|
-| `images` | (required) | Face images, annotated in the order given. |
-| `--out` | `lines_out` | Output folder. |
-| `--pose-json` | none | One `sapiens_pose.py` JSON per image (from a WholeBody model), used instead of running the model. |
-| `--model` | `2b-wholebody` | Pose model; must be a `*-wholebody` model. |
-| `--checkpoint` | none | Local WholeBody `.pt2` checkpoint. Overrides `--model`. |
-| `--device` | `cuda` if available | Device to run on. |
-| `--detector` | `torchvision` | `none` uses the whole image as the person box. |
-| `--det-thr` | `0.5` | Person detector confidence threshold. |
-| `--ear-points` | `4` | Points to click per ear, top to lobe. `0` skips the ears. |
-| `--hair-points` | `9` | Points along the hair outline, from the left-side ear over the head to the right-side ear. |
-| `--hairline-points` | `0` | Points along the forehead hairline. `0` skips it. |
-| `--reference` | first image of the run | A previous `*_lines.json` to show beside each image while you click. |
-| `--skip` | none | Sections to leave out, for features that are hidden in any of the images (e.g. `--skip ear_image_right`). Applies to every image in the run so lines still match. Names: `ear_image_left`, `ear_image_right`, `hair`, `hairline`, or any `FACE_POLYLINES` key (`jaw`, `brow_a`, `eye_b`, ...). |
+- Left-click adds a point; right-click or Backspace removes the last one.
+- Click in the same order on every image.
+- **Skip section** (or `S`) drops a feature that isn't visible from all images.
 
-Which face lines are used is set by `FACE_POLYLINES` at the top of `face_lines.py`.
+Run with `--help` for the point counts and other options.
+
+### Image morph (`old/morph.ipynb`)
+
+Load two line files and their images, then call `morph` with the blend weight `t`:
+
+```python
+norton = json.load(open("./examples/lines2/norton_lines.json"))
+pitt = json.load(open("./examples/lines2/pitt_lines.json"))
+nortonimg = cv2.cvtColor(cv2.imread(norton["image"]), cv2.COLOR_BGR2RGB)
+pittimg = cv2.cvtColor(cv2.imread(pitt["image"]), cv2.COLOR_BGR2RGB)
+frame = morph(nortonimg, norton["lines"], pittimg, pitt["lines"], t=0.5)
+```
+
+Call it over a range of `t` to make a video:
+
+<img src="./old/example1.gif"><br/>
+<img src="./old/example2.gif"><br/>
+
+## AI usage
+
+- The morphing code in `old/morph.ipynb` is my own, apart from debugging and speed optimizations.
+- Claude wrote the pose and segmentation runners (`sapiens_pose.py`, `sapiens_seg.py`, `old/run_sapiens.py`) and `old/face_lines.py`, which run the models and provide a UI for clicking points around the head.
+- Claude Code wrote the video morph pipeline (`video_io.py`, `video_pose.py`, `pose_matching.py`, `mls_lines.py`, `morph_*.py`, `mls_morph.py`, `pipeline.ipynb`, `old/video_morph.ipynb`) and this README.

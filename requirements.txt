@@ -5,3 +5,6 @@ opencv-python
 numpy
 huggingface_hub
 matplotlib
+tqdm
+imageio
+imageio-ffmpeg

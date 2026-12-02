@@ -239,7 +239,7 @@ def collect_images(inputs: list[str]) -> list[Path]:
     return paths
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("inputs", nargs="+", help="image files and/or directories")
     ap.add_argument("--model", default="1b-goliath", choices=sorted(CHECKPOINTS), help="checkpoint to download from Hugging Face")
@@ -255,7 +255,7 @@ def main():
     ap.add_argument("--kpt-thr", type=float, default=0.3, help="min keypoint score to draw")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--no-vis", action="store_true", help="skip writing visualization images")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     device = torch.device(args.device)
     ckpt = resolve_checkpoint(args.model, args.checkpoint)
