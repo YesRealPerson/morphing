@@ -44,7 +44,7 @@ Each step runs the earlier steps' work it needs. Poses come from the cache when 
 
 ### Step 1: Pose (`video_pose.py`)
 
-Each frame goes through a Faster R-CNN person detector, which keeps the largest person, and then the Sapiens Goliath pose model (308 keypoints). Results are cached as `cache/<video>_<hash>_sapiens<size>_s<stride>.npz`, with the following arrays:
+Each frame goes through a Faster R-CNN person detector, which keeps the largest person, and then the Sapiens Goliath pose model (308 keypoints). Decoding, detection and Sapiens run as overlapping stages. Results are cached as `cache/<video>_<hash>_sapiens<size>_s<stride>[_fp16].npz` (fp32 caches have no suffix; a cache of another precision is used if there is none of the configured one), with the following arrays:
 
 | Array | Contents |
 |---|---|
@@ -59,8 +59,9 @@ Settings are in `PoseConfig`:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `model_size` | `"0.3b"` | Sapiens size: `0.3b`, `0.6b`, `1b` or `2b`. |
-| `precision` | `"fp32"` | `fp16`/`bf16` are faster on GPU. |
+| `model_size` | `"0.3b"` | Sapiens size: `0.3b`, `0.6b` or `1b` (no 2b pose checkpoint is published). On an RTX 4080 SUPER in fp16: 13.3, 7.4 and 5.8 frames/s. |
+| `precision` | `"fp16"` | Sapiens weights. `fp16` is about 3.5x faster than `fp32`; 97% of keypoints come out identical, the rest are near-ties between two positions. |
+| `batch_size` | `1` | Crops per Sapiens call. Larger batches are no faster, and in fp16 change ~1% of keypoints. |
 | `frame_stride` | `1` | Process every Nth frame. `2` halves the time on long videos. |
 | `force_recompute` | `False` | Ignore the cache. |
 
@@ -72,6 +73,8 @@ The distance between frame *i* of A and frame *j* of B is the sum of these terms
 - **Position:** `position_weight` × the distance between the two hip midpoints, as fractions of the frame, plus `scale_weight` × |log of the subject size ratio|. This makes a good fit also need the person in about the same place and size in the frame.
 - **Velocity** (optional, `use_velocity`): the same RMS distance on pose velocities.
 
+**Mirroring** (`allow_mirror`, on by default; `--no-mirror` turns it off): every distance is also computed with B flipped left-right. The x coordinates are mirrored and left and right keypoints are swapped, so a skater spinning clockwise can match one spinning counter-clockwise. A fit is flipped or not for its whole sequence, and a flipped fit has `"mirror_b": true`. Step 3 then flips B's frames for the whole output, so any text in B (scoreboards, broadcaster logos) reads backwards.
+
 A **sequence fit** is the mean distance over `num_frame_seq` consecutive frames of A and B at the same speed. The best fits, each at least a sequence length apart, are written to `outputs/<A>__<B>/matches.json`:
 
 ```json
@@ -81,7 +84,7 @@ A **sequence fit** is the mean distance over `num_frame_seq` consecutive frames 
   "sequence_matches": [
     {"rank": 1, "start_a": {"frame": 51, "time": 1.7}, "end_a": {"frame": 60, "time": 2.0},
      "start_b": {"frame": 39, "time": 1.3}, "end_b": {"frame": 48, "time": 1.6}, "num_frames": 10,
-     "distance": 0.1797, "pose_distance": 0.11686, "position_distance": 0.12568}
+     "distance": 0.1797, "pose_distance": 0.11686, "position_distance": 0.12568, "mirror_b": false}
   ],
   "frame_matches": [{"rank": 1, "a": {"frame": 58, "time": 1.9333}, "b": {"frame": 46, "time": 1.5333},
                      "distance": 0.15062, "pose_distance": 0.09176, "position_distance": 0.11772}]
@@ -94,7 +97,8 @@ The morph blends A's frames `a0 … a0+n-1` into B's frames `b0 … b0+n-1`, whe
 
 1. **Line handles:** the skeleton bones from the keypoints in A and in B. With `seg_handles` set, segmentation handles are added too (see below).
 2. **Warp:** both frames are warped with rigid line MLS onto in-between handles `(1-g)·lines_A + g·lines_B`. With `geom_ramp = 1`, `g` follows `t`: at the first frame B is warped onto A's pose, at 50% both are at the average pose, and at the end A is warped onto B's.
-3. **Dissolve:** the two warped frames are cross-dissolved with `t`.
+3. **Align:** optical flow between the two warped frames moves each the rest of the way onto the other (`flow_align`).
+4. **Dissolve:** the two frames are cross-dissolved: the silhouette with `t`, the colours over a shorter window in the middle and per pyramid band (`dissolve_window`, `dissolve_bands`).
 
 With `output = "full"` (the default), the morph is computed on a crop around the subject. The subject's alpha comes from Sapiens body-part segmentation. The morphed subject is then pasted, with a feathered edge, onto a background dissolved between the two videos, at a position and size interpolated between A's and B's.
 
@@ -103,8 +107,11 @@ Main settings are in `MorphConfig`:
 | Setting | Default | Options |
 |---|---|---|
 | `output` | `"full"` | `"full"`: whole frames. `"center"`: a `center_crop_size` crop that follows the subject, so they stay put in the frame. `"crop"`: the subject crop only. |
-| `seg_handles` | `"none"` | `"none"`: skeleton keypoints only. `"outline"`: extra handles along the silhouette outline. `"rays"`: handles where rays out from the bones hit the segmentation edge. `"both"`. |
-| `use_arm_layers` | `False` | Cut out each forearm and hand and warp it as a separate layer over the body. This avoids the torn, doubled hand you get when a hand slides across the body. |
+| `seg_handles` | `"parts+rays"` | Handles from the segmentation, on top of the skeleton bones. `"parts"`: the silhouette outline split by body part and by side of the part's bone (skin and shoe labels name the part; clothing goes to the nearest bone), matched side by side between A and B. `"rays"`: handles where rays out from the bones hit the segmentation edge. `"outline"`: the outline cut into arcs between anchors (head top, shoulders, hands, hips, feet, elbows, knees) in cyclic order; it folds when a limb crosses the body. `"none"`: skeleton only. Combine kinds with `+`; `"both"` = `"outline+rays"`. |
+| `use_arm_layers` | `True` | Cut out each forearm and hand and warp it as a separate layer over the body. This avoids the torn, doubled hand you get when a hand slides across the body. |
+| `flow_align` | `True` | After the line warp, estimate dense optical flow (RAFT) between the two warped frames and move each part of the way along it, so leftover offsets in clothing, hair and edges line up before the dissolve. Only flow that is inside the person, consistent forward and backward, and under `flow_max_frac` of the height is used. |
+| `dissolve_window` | `0.75` | The colours switch from A to B over this fraction of the blend, centred, on a smoothstep; the shape still moves over the whole blend. `1` is the plain linear dissolve. Shorter shows a double image for fewer frames. |
+| `dissolve_bands` | `4` | Laplacian pyramid bands: the finest switches over `dissolve_window`, coarser ones over longer windows up to the whole blend, so fine texture does not double while overall colour still changes gradually. `1` = single band. |
 | `background_mode` | `"inpaint"` | `"inpaint"`: each frame with the subject inpainted; works with a moving camera. `"plate"`: a clean background plate (median over time) plus a shadow alpha; cleaner with a tripod. |
 | `align_cameras` | `False` | `"plate"` only: align A's and B's framing on a fitted horizon or baseboard line. |
 | `seg_box_padding` | `2.5` | Context around the subject given to the segmentation model. Below about 2, patterned clothing tends to get labelled background. |
@@ -119,12 +126,24 @@ Each arc between anchors is resampled to the same number of points in A and B, a
 
 **Composite** (`make_composite`, or `--composite N`): one video that goes back and forth between the clips. The valid fits among the top *N* are taken in rank order, alternating direction: the 1st morphs A→B, the 2nd B→A, and so on. Each has `context_sec` of the source before the morph and of the target after it. A fit is skipped if it starts within `min_gap_sec` (1 s) of a fit already used, or if fewer than 95% of the skeleton bones are reliable in it.
 
+### Chains through N videos
+
+```
+python chain_matching.py video/a.mp4 video/b.mp4 video/c.mp4 [--fixed-order] [--min-segment 2]
+python chain_morph.py    video/a.mp4 video/b.mp4 video/c.mp4 [--context 3] [--clip 3]
+```
+
+A chain plays every video once. The first plays from its start, each cut morphs into the next video at a matched frame, and the last plays to its end. `chain_matching.py` picks the cuts, and by default the order too, to minimize the sum of the cut distances. Each cut distance is the same sequence distance `pose_matching.py` uses. Time only moves forward in each video: a video is left at least `--min-segment` seconds (default 2) after the blend that entered it ends, and every blend fits inside its videos. The search is exact (dynamic programming over subsets of videos) for up to 12 videos (10 short clips take about 5 s); with `--fixed-order` the videos are visited in the order given, with no limit. With mirroring on, each video also plays either as recorded or flipped left-right for its whole time in the chain (`"mirrored"` in `chain.json`), whichever gives the lower total. The first video is never flipped, since flipping every video changes nothing. Short clips may not fit in the middle of a chain: a middle video needs two blends plus `--min-segment`, so lower `--min-segment` if no chain is found.
+
+`chain_morph.py` takes the videos in the same order (that order names the folder `outputs/chain__<v1>__<v2>__.../`). It writes `chain_mls_morph.mp4`, plus `chain_mls_morph_cut<k>_clip.mp4` for each cut: that morph with up to `--clip` seconds on either side, never reaching into a neighbouring morph. The morph settings are the same as in `mls_morph.py`.
+
 ### Outputs (`outputs/<A>__<B>/`)
 
 | File | Made by |
 |---|---|
 | `matches.json` | Step 2. |
 | `rank<r>_mls_morph.mp4` | Step 3: A, then the morph at fit *r*, then B. Frames are tagged `A` / `MLS` / `B`. |
+| `rank<r>_mls_morph_clip.mp4` | Step 3: the same morph with only 3 s of A before and of B after it (`--clip SECONDS`, `0` = off); shorter on a side where the video runs out. Not written when `--context` is already that short. |
 | `rank<r>_mls_warps.mp4` | Step 3 with `--warps`: the two warped frames side by side, with the in-between handles drawn. |
 | `composite_mls_morph.mp4` | Composite; each morph is tagged `#rank A->B` or `#rank B->A`. |
 
@@ -135,6 +154,8 @@ Each arc between anchors is resampled to the same number of points in A and B, a
 | [video_io.py](video_io.py) | `Video` reader (handles phone rotation metadata) and the H.264 writer. |
 | [video_pose.py](video_pose.py) | Step 1: `PoseConfig`, `PoseEstimator`, `run_pose`, `draw_pose`, keypoint and skeleton definitions. |
 | [pose_matching.py](pose_matching.py) | Step 2: `MatchConfig`, the distance terms, `match_videos`, heatmap plots. |
+| [chain_matching.py](chain_matching.py) | Step 2 for N videos: `ChainConfig`, `match_chain` (best order and cuts), `chain.json`. |
+| [chain_morph.py](chain_morph.py) | Step 3 for N videos: `morph_chain` renders a chain, with a clip per cut. |
 | [mls_lines.py](mls_lines.py) | `rigid_mls_lines`: rigid MLS with line segments, using the closed-form integrals of the paper's Appendix B. |
 | [morph_plan.py](morph_plan.py) | `MorphConfig`, `Pair`, transition plans, subject crops, keypoint tracks and the layered warp and dissolve. |
 | [morph_handles.py](morph_handles.py) | Line handles: skeleton, segmentation (outline and rays), fingertips and arm layers. |

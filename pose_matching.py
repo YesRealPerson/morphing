@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from video_io import pair_output_dir
-from video_pose import GOLIATH_BODY, MATCH_IDS, PoseConfig, run_pose
+from video_pose import GOLIATH_BODY, MATCH_IDS, PoseConfig, mirror_pose, run_pose
 
 
 @dataclass
@@ -35,6 +35,7 @@ class MatchConfig:
     num_frame_seq: int = 10           # sequence length in processed frames
     edge_margin: int = 1              # keep fits >= this many frames from either end of a video
     top_k: int = 20                   # fits written to matches.json
+    allow_mirror: bool = True         # also try B flipped left-right; a fit then says mirror_b and step 3 flips B
 
 
 # ---------------- distances ----------------
@@ -127,6 +128,28 @@ def distance_matrices(video_a, pose_a, video_b, pose_b, cfg: MatchConfig):
     return dict(D=D, D_pose=D_pose, D_pos=D_pos, ok_a=ok_a, ok_b=ok_b)
 
 
+def oriented_matrices(video_a, pose_a, video_b, pose_b, cfg: MatchConfig):
+    """distance_matrices plus their sequence scores S, S_pose, S_pos, where with cfg.allow_mirror every entry is the
+    better of B as is and B flipped left-right. mirror_D / mirror_S mark the entries where the flipped B won. A
+    sequence keeps one orientation throughout (S is the min of the two orientations' sequence scores)."""
+    out = None
+    for mirror in ([False, True] if cfg.allow_mirror else [False]):
+        M = distance_matrices(video_a, pose_a, video_b, mirror_pose(pose_b, video_b.width) if mirror else pose_b, cfg)
+        for k in ("D", "D_pose", "D_pos"):
+            M["S" + k[1:]] = sequence_scores(M[k], cfg.num_frame_seq)
+        if out is None:
+            out = M
+            out["mirror_D"], out["mirror_S"] = np.zeros(M["D"].shape, bool), np.zeros(M["S"].shape, bool)
+            continue
+        for fam, mask in (("D", "mirror_D"), ("S", "mirror_S")):
+            better = M[fam] < out[fam]
+            out[mask] = better
+            for k in (fam, fam + "_pose", fam + "_pos"):
+                out[k] = np.where(better, M[k], out[k])
+        del M
+    return out
+
+
 def sequence_scores(D, L):
     """S[i, j] = mean_k D[i+k, j+k], k = 0..L-1 (same-speed diagonals). inf if any frame pair is inf."""
     Na, Nb = D.shape
@@ -164,14 +187,16 @@ def _num(x):
 
 
 def match_videos(video_a, pose_a, video_b, pose_b, cfg: MatchConfig = None, pose_cfg: PoseConfig = None):
-    """Ranked sequence and frame fits (the matches.json dict) plus the distance matrices (key "_matrices")."""
+    """Ranked sequence and frame fits (the matches.json dict), and dict(S = sequence distances as float32, ok_a,
+    ok_b) for plotting. The full frame-distance matrices are freed (they are N_A x N_B float64, ~0.3 GB each for
+    two 4-minute videos)."""
     cfg = cfg or MatchConfig()
     pose_cfg = pose_cfg or PoseConfig()
-    M = distance_matrices(video_a, pose_a, video_b, pose_b, cfg)
+    M = oriented_matrices(video_a, pose_a, video_b, pose_b, cfg)
     ids_a, ids_b = pose_a["frame_ids"], pose_b["frame_ids"]
     at = lambda ids, vid, i: dict(frame=int(ids[i]), time=round(float(ids[i]) / vid.fps, 4))
     L = cfg.num_frame_seq
-    S, S_pose, S_pos = (sequence_scores(M[k], L) for k in ("D", "D_pose", "D_pos"))
+    S, S_pose, S_pos = M["S"], M["S_pose"], M["S_pos"]
     seq_fits = find_top_matches(S, cfg.top_k, cfg.edge_margin, suppress=max(5, L))
     frame_fits = find_top_matches(M["D"], cfg.top_k, cfg.edge_margin)
     matches = dict(
@@ -182,14 +207,16 @@ def match_videos(video_a, pose_a, video_b, pose_b, cfg: MatchConfig = None, pose
         # best runs of num_frame_seq consecutive frames, best first; distances are means over the run
         sequence_matches=[dict(rank=r, start_a=at(ids_a, video_a, i), end_a=at(ids_a, video_a, i + L - 1),
                                start_b=at(ids_b, video_b, j), end_b=at(ids_b, video_b, j + L - 1), num_frames=L,
-                               distance=_num(d), pose_distance=_num(S_pose[i, j]), position_distance=_num(S_pos[i, j]))
+                               distance=_num(d), pose_distance=_num(S_pose[i, j]), position_distance=_num(S_pos[i, j]),
+                               mirror_b=bool(M["mirror_S"][i, j]))
                           for r, (i, j, d) in enumerate(seq_fits, 1)],
         # best single frame pairs, best first
         frame_matches=[dict(rank=r, a=at(ids_a, video_a, i), b=at(ids_b, video_b, j), distance=_num(d),
-                            pose_distance=_num(M["D_pose"][i, j]), position_distance=_num(M["D_pos"][i, j]))
+                            pose_distance=_num(M["D_pose"][i, j]), position_distance=_num(M["D_pos"][i, j]),
+                            mirror_b=bool(M["mirror_D"][i, j]))
                        for r, (i, j, d) in enumerate(frame_fits, 1)],
     )
-    return matches, dict(M, S=S)
+    return matches, dict(S=S.astype(np.float32), ok_a=M["ok_a"], ok_b=M["ok_b"])
 
 
 def write_matches(matches, path):
@@ -200,8 +227,8 @@ def write_matches(matches, path):
 def print_fits(matches, n=5):
     for f in matches["sequence_matches"][:n]:
         print(f"  {f['rank']}. A {f['start_a']['time']:7.2f}s (frame {f['start_a']['frame']})  <->  "
-              f"B {f['start_b']['time']:7.2f}s (frame {f['start_b']['frame']})   d = {f['distance']} "
-              f"(pose {f['pose_distance']}, position {f['position_distance']})")
+              f"B {f['start_b']['time']:7.2f}s (frame {f['start_b']['frame']}){' mirrored' if f.get('mirror_b') else ''}"
+              f"   d = {f['distance']} (pose {f['pose_distance']}, position {f['position_distance']})")
 
 
 def plot_distance_heatmap(D, picks, t_a, t_b, title, cbar_label="distance",
@@ -243,13 +270,14 @@ def main(argv=None):
     ap.add_argument("--position-weight", type=float, default=MatchConfig.position_weight)
     ap.add_argument("--scale-weight", type=float, default=MatchConfig.scale_weight)
     ap.add_argument("--velocity", action="store_true", help="add the velocity term")
+    ap.add_argument("--no-mirror", action="store_true", help="do not try B flipped left-right")
     ap.add_argument("--top-k", type=int, default=MatchConfig.top_k)
     ap.add_argument("--out", default=None, help="matches.json path (default outputs/<A>__<B>/matches.json)")
     args = ap.parse_args(argv)
     pose_cfg = PoseConfig(model_size=args.model_size, frame_stride=args.stride)
     (va, pa), (vb, pb) = run_pose([args.video_a, args.video_b], pose_cfg)
     cfg = MatchConfig(num_frame_seq=args.seq, position_weight=args.position_weight, scale_weight=args.scale_weight,
-                      use_velocity=args.velocity, top_k=args.top_k)
+                      use_velocity=args.velocity, top_k=args.top_k, allow_mirror=not args.no_mirror)
     matches, _ = match_videos(va, pa, vb, pb, cfg, pose_cfg)
     out = Path(args.out) if args.out else pair_output_dir(args.video_a, args.video_b) / "matches.json"
     write_matches(matches, out)

@@ -434,6 +434,132 @@ def outline_handle_lines(kp_a, sc_a, segs_a, kp_b, sc_b, segs_b, tips, cfg):
     return np.stack(la, 1), np.stack(lb, 1), names
 
 
+# ---------------- "parts": outline split by body part and bone side ----------------
+# Each part is a bone (start, end) from the keypoints. An outline point belongs to the part its segmentation label
+# names (skin and shoe classes are per part); clothing and apparel go to the nearest bone. Points on the two sides
+# of a part's bone form separate runs, so A's outer left sleeve pairs with B's outer left sleeve whatever else the
+# outline does (limbs crossing the body break the cyclic order "outline" relies on, not this).
+PART_BONES = {"head": ("neck", HEAD_POINTS), "torso": (("left_shoulder", "right_shoulder"), ("left_hip", "right_hip"))}
+for _s in ("left", "right"):
+    PART_BONES.update({f"{_s}_upper_arm": (f"{_s}_shoulder", f"{_s}_elbow"),
+                       f"{_s}_forearm": (f"{_s}_elbow", f"{_s}_wrist"),
+                       f"{_s}_thigh": (f"{_s}_hip", f"{_s}_knee"),
+                       f"{_s}_shin": (f"{_s}_knee", f"{_s}_ankle"),
+                       f"{_s}_foot": (f"{_s}_ankle", (f"{_s}_big_toe", f"{_s}_small_toe"))})
+PART_OF_LABEL = {SEG_ID[c]: "head" for c in ("Face_Neck", "Hair", "Lower_Lip", "Upper_Lip", "Lower_Teeth",
+                                               "Upper_Teeth", "Tongue")}
+PART_OF_LABEL[SEG_ID["Torso"]] = "torso"
+for _s, _S in (("left", "Left"), ("right", "Right")):
+    PART_OF_LABEL.update({SEG_ID[f"{_S}_Upper_Arm"]: f"{_s}_upper_arm", SEG_ID[f"{_S}_Lower_Arm"]: f"{_s}_forearm",
+                          SEG_ID[f"{_S}_Hand"]: f"{_s}_forearm", SEG_ID[f"{_S}_Upper_Leg"]: f"{_s}_thigh",
+                          SEG_ID[f"{_S}_Lower_Leg"]: f"{_s}_shin", SEG_ID[f"{_S}_Sock"]: f"{_s}_shin",
+                          SEG_ID[f"{_S}_Shoe"]: f"{_s}_foot", SEG_ID[f"{_S}_Foot"]: f"{_s}_foot"})
+
+
+def _flat(spec):
+    return spec if isinstance(spec, tuple) else (spec,)
+
+
+def part_runs(labels, kp, sc, tips_k, cfg):
+    """One frame: ({(part, side): outline run (m, 2), ordered along the bone}, torso) or None."""
+    conf = lambda names: all(sc[GOLIATH_BODY[x]] >= cfg.conf for x in names)
+    if not conf(("left_shoulder", "right_shoulder", "left_hip", "right_hip")):
+        return None
+    sh, hp = kp_point(kp, ("left_shoulder", "right_shoulder")), kp_point(kp, ("left_hip", "right_hip"))
+    torso = float(np.linalg.norm(sh - hp))
+    if torso < 5:
+        return None
+    c, _ = person_outline(labels, kp, sc, torso, cfg.conf)
+    if c is None or len(c) < 20:
+        return None
+    parts, S, E = [], [], []
+    for name, (s, e) in PART_BONES.items():
+        if not conf(_flat(s) + _flat(e)):
+            continue
+        p0, p1 = kp_point(kp, s), kp_point(kp, e)
+        side = name.split("_")[0]
+        if name.endswith("forearm") and tips_k.get(side) is not None:
+            p1 = tips_k[side]                                    # forearm part runs on to the fingertip
+        parts.append(name); S.append(p0); E.append(p1)
+    if len(parts) < 2:
+        return None
+    S, E = np.array(S), np.array(E)
+    V = E - S
+    L2 = np.maximum((V ** 2).sum(1), 1e-9)
+    u = np.clip(((c[:, None] - S[None]) * V[None]).sum(-1) / L2[None], 0, 1)           # (m, P) along each bone
+    d = np.linalg.norm(c[:, None] - (S[None] + u[..., None] * V[None]), axis=-1)       # distance to each bone
+    owner = np.argmin(d, 1)
+    H, W = labels.shape
+    ci = np.clip(np.rint(c).astype(int), 0, [W - 1, H - 1])
+    by_name = {nm: i for i, nm in enumerate(parts)}
+    lab_part = np.array([by_name.get(PART_OF_LABEL.get(int(l)), -1) for l in labels[ci[:, 1], ci[:, 0]]])
+    owner = np.where(lab_part >= 0, lab_part, owner)
+    rel = c - S[owner]
+    side = np.sign(V[owner, 0] * rel[:, 1] - V[owner, 1] * rel[:, 0]).astype(int)
+    key = owner * 2 + (side > 0)
+    m, runs = len(c), {}
+    starts = np.flatnonzero(key != np.roll(key, 1))
+    if len(starts) == 0:
+        return None
+    for a, b in zip(starts, np.roll(starts, -1)):                # cyclic runs of equal key
+        n_run = (b - a) % m or m
+        idx = (a + np.arange(n_run)) % m
+        k = int(key[a])
+        if k not in runs or n_run > len(runs[k]):
+            runs[k] = idx
+    out = {}
+    for k, idx in runs.items():
+        pi, sd = k // 2, "+" if k % 2 else "-"
+        run = c[idx]
+        if np.linalg.norm(np.diff(run, axis=0), axis=1).sum() < 0.15 * torso:
+            continue
+        if u[idx[0], pi] > u[idx[-1], pi]:
+            run = run[::-1]                                      # from the bone's start towards its end
+        out[(parts[pi], sd)] = run
+    return out, torso
+
+
+def part_handle_lines(kp_a, sc_a, segs_a, kp_b, sc_b, segs_b, tips, cfg):
+    """Handles along the outline, per body part and bone side, resampled to the same number of points in A and B.
+    Returns lines_a, lines_b (n, M, 2, 2) and M names."""
+    n = len(segs_a)
+    rec = {}
+    for which, kp, sc, segs in (("A", kp_a, sc_a, segs_a), ("B", kp_b, sc_b, segs_b)):
+        rec[which] = [part_runs(segs[k], kp[k], sc[k],
+                                {s: (tips[(s, which)][k] if (s, which) in tips else None) for s in ("left", "right")},
+                                cfg) for k in range(n)]
+    keys = sorted({key for w in ("A", "B") for r in rec[w] if r is not None for key in r[0]})
+    vf = cfg.seg_valid_fraction
+    names, la, lb, kept, dropped = [], [], [], [], []
+    for key in keys:
+        has = {w: np.array([r is not None and key in r[0] for r in rec[w]]) for w in ("A", "B")}
+        if min(has["A"].mean(), has["B"].mean()) < vf:
+            continue
+        rel = {w: np.median([np.linalg.norm(np.diff(r[0][key], axis=0), axis=1).sum() / r[1]
+                             for r, ok in zip(rec[w], has[w]) if ok]) for w in ("A", "B")}
+        ratio = max(rel.values()) / max(min(rel.values()), 1e-6)
+        if ratio > cfg.outline_max_arc_ratio:
+            dropped.append(f"{key[0]}{key[1]} (length ratio {ratio:.1f})")
+            continue
+        n_seg = int(np.clip(round(np.mean(list(rel.values())) / cfg.outline_spacing), 1, 40))
+        pts = {}
+        for w in ("A", "B"):
+            x = np.full((n, n_seg + 1, 2), np.nan)
+            for k, (r, ok) in enumerate(zip(rec[w], has[w])):
+                if ok:
+                    x[k] = _resample(r[0][key], n_seg)
+            pts[w] = fill_smooth(x.reshape(n, -1), cfg.seg_smooth).reshape(n, n_seg + 1, 2)
+        for q in range(n_seg):
+            names.append(f"part_{key[0]}{key[1]}_{q}")
+            la.append(pts["A"][:, q:q + 2]); lb.append(pts["B"][:, q:q + 2])
+        kept.append(f"{key[0]}{key[1]}:{n_seg}")
+    print(f"Parts: {len(kept)} part sides -> {len(names)} line handles"
+          + (f" | dropped: {', '.join(dropped)}" if dropped else ""))
+    if not names:
+        return np.empty((n, 0, 2, 2)), np.empty((n, 0, 2, 2)), []
+    return np.stack(la, 1), np.stack(lb, 1), names
+
+
 # ---------------- arm layers ----------------
 def arm_mask(labels, elbow, wrist, tip, cfg):
     """uint8 (H, W) mask (0/255) of a forearm + hand: person pixels in a capsule around elbow -> wrist (minus head,
@@ -477,16 +603,19 @@ def build_morph_lines(plan):
         seg_b = segment_frames(pair.video_b, pair.pose_b, fr_b, cfg)
         sa, sb = [seg_a[f] for f in fr_a], [seg_b[f] for f in fr_b]
         extra = []                                                       # (lines_a, lines_b, names)
-        tips, hand_lines = ({}, []) if cfg.seg_handles == "none" and not cfg.use_arm_layers else \
+        kinds = cfg.seg_handle_kinds
+        tips, hand_lines = ({}, []) if not kinds and not cfg.use_arm_layers else \
             hand_tracks(kp_a, sc_a, sa, kp_b, sc_b, sb, cfg)
         if hand_lines:
             extra.append((np.stack([np.stack([p0, p1], 1) for _, p0, p1, _, _ in hand_lines], 1),
                           np.stack([np.stack([p0, p1], 1) for _, _, _, p0, p1 in hand_lines], 1),
                           [h[0] for h in hand_lines]))
-        if cfg.seg_handles in ("rays", "both"):
+        if "rays" in kinds:
             extra.append(ray_handle_lines(kp_a, sc_a, sa, kp_b, sc_b, sb, tips, cfg))
-        if cfg.seg_handles in ("outline", "both"):
+        if "outline" in kinds:
             extra.append(outline_handle_lines(kp_a, sc_a, sa, kp_b, sc_b, sb, tips, cfg))
+        if "parts" in kinds:
+            extra.append(part_handle_lines(kp_a, sc_a, sa, kp_b, sc_b, sb, tips, cfg))
         for la, lb, nm in extra:
             if len(nm):
                 raw_a, raw_b = np.concatenate([raw_a, la], 1), np.concatenate([raw_b, lb], 1)
@@ -497,7 +626,8 @@ def build_morph_lines(plan):
                 if bone not in names:
                     continue                                             # forearm not reliable in both videos
                 sel = np.array([i for i, nm in enumerate(names) if nm == bone or nm == f"{side}_hand_axis"
-                                or nm.startswith((f"seg_{side}_forearm", f"seg_{side}_hand", f"outline_{side}_forearm"))])
+                                or nm.startswith((f"seg_{side}_forearm", f"seg_{side}_hand", f"outline_{side}_forearm",
+                                                  f"part_{side}_forearm"))])
                 masks = []
                 for kp, seg, frs, which in ((kp_a, seg_a, fr_a, "A"), (kp_b, seg_b, fr_b, "B")):
                     el, wr = kp_point(kp, f"{side}_elbow"), kp_point(kp, f"{side}_wrist")

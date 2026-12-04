@@ -30,14 +30,27 @@ class MorphConfig:
     # ---- blend ----
     overlap: int = None                   # blend length in processed frames (None: num_frame_seq + 2 from matches.json)
     geom_ramp: float = 1.0                # 1: pose moves A -> B with the dissolve; 0: A snaps straight to B's pose
+    dissolve_window: float = 0.75         # colours switch A -> B over this fraction of the blend, centred, on a
+                                          # smoothstep (1 = linear over the whole blend). The shape still moves over
+                                          # the whole blend; a shorter window shows a double image for fewer frames
+    dissolve_bands: int = 4               # > 1: Laplacian pyramid levels; the finest switches over dissolve_window,
+                                          # coarser ones over longer windows up to the whole blend
     mls_step: int = 4                     # MLS grid spacing in px (1 = exact, much slower)
     conf: float = 0.3                     # keypoint confidence for a bone to count as reliable in a frame
     line_fraction: float = 0.8            # bone must be reliable in this fraction of the blend frames of A and B
     kp_smooth: int = 3                    # temporal smoothing of keypoints (frames)
     conf_threshold: float = 0.3           # keypoint confidence used for subject tracks / boxes
+    # ---- residual optical-flow alignment (morph_flow.py) ----
+    flow_align: bool = True               # after the line warp, align the two frames with RAFT flow before dissolving
+    flow_scale: float = 0.5               # flow computed at this fraction of the crop size
+    flow_iters: int = 12                  # RAFT refinement iterations
+    flow_max_frac: float = 0.1            # flow longer than this x crop height is not trusted
+    flow_consistency_px: float = 1.0      # forward-backward tolerance (px) on top of 10% of the flow length
+    flow_feather: float = 0.01            # blur (x crop height) of the trust map, so trusted regions fade out
     # ---- line handles from the segmentation ----
-    seg_handles: str = "none"             # "none": skeleton bones only | "outline": silhouette outline handles
-                                          # | "rays": bone-profile + head rays | "both"
+    seg_handles: str = "parts+rays"       # "none": skeleton bones only | "outline": silhouette outline handles
+                                          # | "rays": bone-profile + head rays | "parts": outline split by body
+                                          # part and bone side | "both" (= "outline+rays"); kinds join with "+"
     seg_model_size: str = "1b"            # sapiens_seg.py checkpoint: "0.3b" | "0.6b" | "1b"
     seg_box_padding: float = 2.5          # segment a box this much larger than the keypoints (the model needs context)
     seg_include_legs: bool = False        # "rays": also profile the legs
@@ -48,7 +61,7 @@ class MorphConfig:
     outline_spacing: float = 0.15         # outline handle length, fraction of the torso length
     outline_snap: float = 0.25            # an anchor must lie within this x torso length of the outline
     outline_max_arc_ratio: float = 1.8    # drop an outline arc whose length (/ torso) in A and B differ more than this
-    use_arm_layers: bool = False          # cut forearm + hand out and warp them separately
+    use_arm_layers: bool = True           # cut forearm + hand out and warp them separately
     arm_radius_frac: float = 0.2          # forearm capsule radius, fraction of forearm length
     arm_feather: float = 1.5              # blur (px) of the arm layer's alpha edge
     # ---- background / paste ("full" and "center") ----
@@ -63,7 +76,7 @@ class MorphConfig:
     shadow_hi: float = 24                 # ... and where it reaches 1
     horizon_search: tuple = (0.5, 1.0)    # "plate": rows (fraction of height) searched for the baseboard edge
     paste_dilate: int = 5                 # grow the pasted subject's alpha by this many px ...
-    paste_feather: int = 10               # ... then blur it with this Gaussian sigma (px)
+    paste_feather: int = 25               # ... then blur it with this Gaussian sigma (px)
 
     @property
     def full(self):
@@ -77,8 +90,17 @@ class MorphConfig:
         return self.crop_size
 
     @property
+    def seg_handle_kinds(self):
+        """The set of segmentation handle kinds in seg_handles ("outline", "rays", "parts")."""
+        kinds = set(self.seg_handles.replace("both", "outline+rays").split("+")) - {"none", ""}
+        unknown = kinds - {"outline", "rays", "parts"}
+        if unknown:
+            raise ValueError(f"Unknown seg_handles kind(s): {', '.join(sorted(unknown))}")
+        return kinds
+
+    @property
     def needs_seg(self):
-        return self.full or self.seg_handles != "none" or self.use_arm_layers
+        return self.full or bool(self.seg_handle_kinds) or self.use_arm_layers
 
 
 @dataclass
@@ -253,13 +275,75 @@ def dissolve_rgba(wa, wb, t, eps=0.05):
     return np.clip(np.dstack([rgb, aa + ab]) * 255, 0, 255).astype(np.uint8)
 
 
-def mls_morph_pair(fa, fb, la, lb, t, step, ramp=1.0, layers_a=(), layers_b=()):
-    """One morph frame: both frames warped onto the in-between lines (1-g) la + g lb, then dissolved with t.
-    Returns (morph, warp_a, warp_b, target lines)."""
+def colour_weight(t, window):
+    """Share of B in the colours at blend position t: a smoothstep over `window` (fraction of the blend, centred on
+    the middle); window >= 1 is the plain linear dissolve t."""
+    if window >= 1:
+        return float(t)
+    x = float(np.clip((t - 0.5) / max(window, 1e-6) + 0.5, 0.0, 1.0))
+    return x * x * (3 - 2 * x)
+
+
+def _pyramid(img, levels):
+    """Laplacian pyramid (finest first, coarsest = the Gaussian residual)."""
+    g, out = img, []
+    for _ in range(levels - 1):
+        down = cv2.pyrDown(g)
+        out.append(g - cv2.pyrUp(down, dstsize=(g.shape[1], g.shape[0])))
+        g = down
+    return out + [g]
+
+
+def _collapse(pyr):
+    img = pyr[-1]
+    for lap in reversed(pyr[:-1]):
+        img = cv2.pyrUp(img, dstsize=(lap.shape[1], lap.shape[0])) + lap
+    return img
+
+
+def blend_layers(wa, wb, t, window, bands):
+    """Dissolve two warped layers (RGB, or RGBA with alpha = person mask). Colours switch from A to B by
+    colour_weight; with bands > 1 in a Laplacian pyramid where the finest band switches over `window` and coarser
+    bands over longer windows up to the whole blend, so fine texture is doubled for fewer frames while overall
+    colour still changes gradually. Alpha (the silhouette) always dissolves linearly with t."""
+    if window >= 1 and bands <= 1:                       # the plain dissolve
+        if wa.shape[2] == 4:
+            return dissolve_rgba(wa, wb, t)
+        return cv2.addWeighted(wa, 1 - t, wb, t, 0.0)
+    A, B = wa.astype(np.float32) / 255, wb.astype(np.float32) / 255
+    rgba = wa.shape[2] == 4
+    if rgba:
+        # Where only one person is present, both layers take that person's colour, so it shows unmixed. A layer
+        # borrows the other's colour only where it has no person itself (alpha < 0.25: soft edges keep their own
+        # colour) and the other one does; where neither has the person both keep their own (background) colour.
+        own_a, own_b = np.clip(A[..., 3:] * 4, 0, 1), np.clip(B[..., 3:] * 4, 0, 1)
+        A0, B0 = A[..., :3], B[..., :3]
+        A = own_a * A0 + (1 - own_a) * (own_b * B0 + (1 - own_b) * A0)
+        B = own_b * B0 + (1 - own_b) * (own_a * A0 + (1 - own_a) * B0)
+    if bands <= 1:
+        c = colour_weight(t, window)
+        rgb = (1 - c) * A + c * B
+    else:
+        pa, pb = _pyramid(A, bands), _pyramid(B, bands)
+        ws = [colour_weight(t, window + (1 - window) * l / (bands - 1)) for l in range(bands)]
+        rgb = _collapse([(1 - w) * x + w * y for x, y, w in zip(pa, pb, ws)])
+    if rgba:
+        # outside both people (what the feathered paste lets through around the edge) dissolve linearly with t,
+        # like the background the subject is pasted onto
+        person = np.maximum(own_a, own_b)
+        rgb = person * rgb + (1 - person) * ((1 - t) * A + t * B)
+        rgb = np.dstack([rgb, (1 - t) * wa[..., 3:].astype(np.float32) / 255 + t * wb[..., 3:].astype(np.float32) / 255])
+    return np.clip(rgb * 255, 0, 255).astype(np.uint8)
+
+
+def mls_morph_pair(fa, fb, la, lb, t, step, ramp=1.0, layers_a=(), layers_b=(), aligner=None, window=1.0, bands=1):
+    """One morph frame: both frames warped onto the in-between lines (1-g) la + g lb, optionally aligned with each
+    other by optical flow (aligner: morph_flow.FlowAligner), then dissolved with t (blend_layers: window, bands).
+    Returns (morph, warp_a, warp_b, target lines); warp_a / warp_b are the layers that were dissolved."""
     g = geometry_weight(t, ramp)
     lt = (1 - g) * la + g * lb
     warp_a = warp_layered(fa, la, lt, list(layers_a), step)
     warp_b = warp_layered(fb, lb, lt, list(layers_b), step)
-    if fa.shape[2] == 4:
-        return dissolve_rgba(warp_a, warp_b, t), warp_a, warp_b, lt
-    return cv2.addWeighted(warp_a, 1 - t, warp_b, t, 0.0), warp_a, warp_b, lt
+    if aligner is not None and 0 < t < 1:
+        warp_a, warp_b = aligner.align(warp_a, warp_b, g)
+    return blend_layers(warp_a, warp_b, t, window, bands), warp_a, warp_b, lt

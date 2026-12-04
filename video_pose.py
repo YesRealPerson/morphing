@@ -3,11 +3,16 @@
     python video_pose.py video/IMG_5627.MOV video/IMG_5629.MOV [--model-size 0.3b] [--stride 1] [--overlay]
 
 For each video, every FRAME_STRIDE-th frame goes through a Faster R-CNN person detector (largest person) and the
-Sapiens Goliath pose model (308 keypoints). Results are cached in cache/<video>_<hash>_sapiens<size>_s<stride>.npz
-with arrays frame_ids (N,), keypoints (N, 308, 2) in frame pixels, scores (N, 308) and found (N,) (person detected).
+Sapiens Goliath pose model (308 keypoints), in fp16 by default. Decoding, detection and Sapiens run as overlapping
+stages. Results are cached in cache/<video>_<hash>_sapiens<size>_s<stride>[_fp16].npz with arrays frame_ids (N,),
+keypoints (N, 308, 2) in frame pixels, scores (N, 308) and found (N,) (person detected). A cache of another
+precision is used when there is none of the configured one.
 """
 import argparse
+import contextlib
 import hashlib
+import queue
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +51,45 @@ SKELETON_NAMES = [
 ]
 SKELETON_IDX = [(GOLIATH_BODY[a], GOLIATH_BODY[b]) for a, b in SKELETON_NAMES]
 
+def _mirror_permutation():
+    """Index of each Goliath keypoint's left/right counterpart (itself for centre points): body and hands are
+    named left_* / right_*, face points l_* / r_* or *_of_l_* / *_of_r_*."""
+    from sapiens_keypoints import GOLIATH_KEYPOINTS as names
+    swap = {"left": "right", "right": "left", "l": "r", "r": "l"}
+    index = {n: i for i, n in enumerate(names)}
+    return np.array([index["_".join(swap.get(t, t) for t in n.split("_"))] for n in names])
+
+
+GOLIATH_MIRROR = _mirror_permutation()
+
+
+def mirror_pose(pose, width):
+    """The pose sequence of the horizontally flipped video: x -> width - 1 - x, left and right swapped."""
+    kps = pose["keypoints"][:, GOLIATH_MIRROR].copy()
+    kps[..., 0] = (width - 1) - kps[..., 0]
+    return dict(pose, keypoints=kps, scores=pose["scores"][:, GOLIATH_MIRROR])
+
+
+class MirroredVideo(Video):
+    """A Video whose frames come out flipped left-right (same path, size and timing)."""
+
+    def __init__(self, video):
+        self.__dict__.update(video.__dict__)
+        self.mirrored = True
+
+    def iter_frames(self, start=0, stop=None):
+        for idx, f in super().iter_frames(start, stop):
+            yield idx, np.ascontiguousarray(f[:, ::-1])
+
+    def __repr__(self):
+        return super().__repr__()[:-1] + ", mirrored)"
+
+
+def oriented(video, pose, mirror):
+    """(video, pose) as is, or both flipped left-right."""
+    return (MirroredVideo(video), mirror_pose(pose, video.width)) if mirror else (video, pose)
+
+
 SAPIENS_W, SAPIENS_H = 768, 1024  # model input (width, height)
 _MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
 _STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
@@ -54,7 +98,11 @@ _STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
 @dataclass
 class PoseConfig:
     model_size: str = "0.3b"        # Sapiens size: "0.3b" | "0.6b" | "1b" | "2b"
-    precision: str = "fp32"         # "fp32" | "fp16" | "bf16" (fp32 on CPU)
+    precision: str = "fp16"         # Sapiens weights: "fp16" | "bf16" | "fp32" (fp32 on CPU). fp16 is ~3.5x faster
+                                    # than fp32; 97% of keypoints come out identical, the rest are near-ties
+    batch_size: int = 1             # crops per Sapiens call. Larger batches are no faster (one 1024x768 crop already
+                                    # fills the GPU) and in fp16 flip ~1% of keypoints at near-ties vs batch 1
+    prefetch: int = 16              # frames buffered between the decode, detect+crop and Sapiens stages
     device: str = None              # None: "cuda" if available, else "cpu"
     bbox_padding: float = 1.25      # enlarge the detected person box before cropping
     detect_min_score: float = 0.5   # detector confidence for a box to count as a person
@@ -75,20 +123,26 @@ class PoseEstimator:
 
         self.cfg = cfg
         self.device = cfg.resolved_device()
-        precision = cfg.precision if self.device == "cuda" else "fp32"
-        self.amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(precision)
+        self.precision = cfg.precision if self.device == "cuda" else "fp32"
+        self.dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(self.precision, torch.float32)
         repo_id = f"facebook/sapiens-pose-{cfg.model_size}-torchscript"
         files = [f for f in list_repo_files(repo_id) if f.endswith((".pt2", ".pt"))]
         if not files:
             raise RuntimeError(f"No TorchScript checkpoint found in {repo_id}")
         self.model = torch.jit.load(hf_hub_download(repo_id, files[0]), map_location=self.device).eval()
+        if self.dtype == torch.float16:      # cast the weights: autocast does not reach into a TorchScript graph
+            self.model.half()
+        elif self.dtype == torch.bfloat16:
+            self.model.bfloat16()
         self.detector = fasterrcnn_resnet50_fpn(weights=FasterRCNN_ResNet50_FPN_Weights.DEFAULT).to(self.device).eval()
-        print(f"Loaded {repo_id} / {files[0]} on {self.device} ({precision})")
+        self.mean = torch.tensor(_MEAN, device=self.device).view(1, 3, 1, 1)
+        self.std = torch.tensor(_STD, device=self.device).view(1, 3, 1, 1)
+        print(f"Loaded {repo_id} / {files[0]} on {self.device} ({self.precision})")
 
     @torch.no_grad()
     def detect_person_bbox(self, frame_rgb):
         """Largest detected person box (x1, y1, x2, y2) or None."""
-        t = torch.from_numpy(frame_rgb).permute(2, 0, 1).float().div(255).to(self.device)
+        t = torch.from_numpy(frame_rgb).to(self.device).permute(2, 0, 1).float().div(255)
         out = self.detector([t])[0]
         keep = (out["labels"] == 1) & (out["scores"] >= self.cfg.detect_min_score)  # COCO label 1 = person
         if keep.sum() == 0:
@@ -97,16 +151,11 @@ class PoseEstimator:
         areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
         return boxes[areas.argmax()].cpu().numpy()
 
-    @torch.no_grad()
-    def __call__(self, frame_rgb):
-        """keypoints (K, 2) in frame pixels, scores (K,), and whether a person was detected."""
+    def crop(self, frame_rgb, bbox):
+        """Model-input crop (H, W, 3) uint8 around bbox (None = whole frame), padded to the model's aspect ratio,
+        and (s, ox, oy) mapping crop pixels back to the frame: frame = crop * s + (ox, oy)."""
         H0, W0 = frame_rgb.shape[:2]
-        bbox = self.detect_person_bbox(frame_rgb)
-        found = bbox is not None
-        if bbox is None:
-            bbox = np.array([0, 0, W0, H0], dtype=np.float32)  # fall back to the whole frame
-        # crop with padding to the model's aspect ratio
-        x1, y1, x2, y2 = [float(v) for v in bbox]
+        x1, y1, x2, y2 = [float(v) for v in (bbox if bbox is not None else (0, 0, W0, H0))]
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
         w, h = (x2 - x1) * self.cfg.bbox_padding, (y2 - y1) * self.cfg.bbox_padding
         aspect = SAPIENS_W / SAPIENS_H
@@ -117,45 +166,118 @@ class PoseEstimator:
         s = h / SAPIENS_H  # crop pixels per model-input pixel
         ox, oy = cx - w / 2, cy - h / 2
         M = np.array([[1 / s, 0, -ox / s], [0, 1 / s, -oy / s]], dtype=np.float32)
-        crop = cv2.warpAffine(frame_rgb, M, (SAPIENS_W, SAPIENS_H), flags=cv2.INTER_LINEAR)
+        return cv2.warpAffine(frame_rgb, M, (SAPIENS_W, SAPIENS_H), flags=cv2.INTER_LINEAR), (s, ox, oy)
 
-        x = ((crop.astype(np.float32) - _MEAN) / _STD).transpose(2, 0, 1)
-        inp = torch.from_numpy(x).unsqueeze(0).to(self.device)
-        with torch.autocast(device_type="cuda", dtype=self.amp_dtype,
-                            enabled=(self.amp_dtype is not None and self.device == "cuda")):
-            heat = self.model(inp)[0].float()  # (K, Hh, Hw)
-        K, Hh, Hw = heat.shape
-        scores, idx = heat.view(K, -1).max(dim=1)
+    @torch.no_grad()
+    def keypoints(self, crops, xforms):
+        """Sapiens on a batch of crops: keypoints (B, K, 2) in frame pixels and scores (B, K)."""
+        x = torch.from_numpy(np.stack(crops)).to(self.device).permute(0, 3, 1, 2).float()
+        x = ((x - self.mean) / self.std).to(self.dtype)
+        heat = self.model(x)                                     # (B, K, Hh, Hw)
+        B, K, Hh, Hw = heat.shape
+        scores, idx = heat.view(B, K, -1).max(dim=2)
         ys, xs = (idx // Hw).float(), (idx % Hw).float()
         stride = SAPIENS_W / Hw  # heatmap -> model-input pixels
-        kp_in = torch.stack([xs * stride, ys * stride], dim=1).cpu().numpy()
-        kps = kp_in * s + np.array([ox, oy])  # back to frame coordinates
-        return kps.astype(np.float32), scores.cpu().numpy().astype(np.float32), found
+        kp_in = torch.stack([xs * stride, ys * stride], dim=2).cpu().numpy()
+        t = np.array(xforms, dtype=np.float64)                   # (B, 3): s, ox, oy
+        kps = kp_in * t[:, None, :1] + t[:, None, 1:]            # back to frame coordinates
+        return kps.astype(np.float32), scores.float().cpu().numpy().astype(np.float32)
+
+    def __call__(self, frame_rgb):
+        """keypoints (K, 2) in frame pixels, scores (K,), and whether a person was detected."""
+        bbox = self.detect_person_bbox(frame_rgb)
+        crop, xf = self.crop(frame_rgb, bbox)
+        kps, scores = self.keypoints([crop], [xf])
+        return kps[0], scores[0], bbox is not None
 
 
-def cache_file(video, cfg: PoseConfig):
+def cache_file(video, cfg: PoseConfig, precision=None):
+    """Cache path for this video and config. fp32 caches have no precision suffix (as before precision was
+    recorded); fp16 / bf16 ones end in _fp16 / _bf16."""
     st = video.path.stat()
     key = hashlib.md5(f"{video.path.resolve()}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:10]
-    return Path(cfg.cache_dir) / f"{video.path.stem}_{key}_sapiens{cfg.model_size}_s{cfg.frame_stride}.npz"
+    precision = precision or cfg.precision
+    suffix = "" if precision == "fp32" else f"_{precision}"
+    return Path(cfg.cache_dir) / f"{video.path.stem}_{key}_sapiens{cfg.model_size}_s{cfg.frame_stride}{suffix}.npz"
+
+
+def find_cache(video, cfg: PoseConfig):
+    """An existing cache for this video, model size and stride: the configured precision first, else any other
+    (the keypoints of the precisions agree closely). None if there is none or cfg.force_recompute."""
+    if cfg.force_recompute:
+        return None
+    for p in [cfg.precision] + [p for p in ("fp32", "fp16", "bf16") if p != cfg.precision]:
+        path = cache_file(video, cfg, p)
+        if path.exists():
+            return path
+    return None
+
+
+_END = object()
+
+
+def _background(items, size):
+    """Iterate `items` in a background thread, up to `size` ahead; an exception is re-raised in the consumer."""
+    q = queue.Queue(maxsize=size)
+
+    def run():
+        try:
+            for it in items:
+                q.put(it)
+        except BaseException as e:          # handed to the consumer
+            q.put(e)
+            return
+        q.put(_END)
+
+    threading.Thread(target=run, daemon=True).start()
+    while True:
+        it = q.get()
+        if it is _END:
+            return
+        if isinstance(it, BaseException):
+            raise it
+        yield it
 
 
 def extract_pose_sequence(video, cfg: PoseConfig = None, estimator: PoseEstimator = None):
     """Per-frame keypoints of a video, from the cache if present. The model is only loaded when needed.
 
-    Returns dict(frame_ids, keypoints, scores, found)."""
+    Three overlapping stages: decoding (thread), person detection + crop (thread, own CUDA stream), and batched
+    Sapiens (this thread). Returns dict(frame_ids, keypoints, scores, found)."""
     cfg = cfg or PoseConfig()
-    cache = cache_file(video, cfg)
-    if cache.exists() and not cfg.force_recompute:
-        d = np.load(cache)
-        print(f"Loaded cached keypoints: {cache.name}")
+    cached = find_cache(video, cfg)
+    if cached is not None:
+        d = np.load(cached)
+        print(f"Loaded cached keypoints: {cached.name}")
         return {k: d[k] for k in d.files}
-    estimator = estimator or PoseEstimator(cfg)
+    cache = cache_file(video, cfg)
+    est = estimator or PoseEstimator(cfg)
+    frames = _background(((i, f) for i, f in video.iter_frames() if i % cfg.frame_stride == 0), cfg.prefetch)
+    det_stream = torch.cuda.Stream() if est.device == "cuda" else None
+
+    def detect_and_crop():
+        with torch.cuda.stream(det_stream) if det_stream is not None else contextlib.nullcontext():
+            for i, f in frames:
+                bbox = est.detect_person_bbox(f)
+                crop, xf = est.crop(f, bbox)
+                yield i, crop, xf, bbox is not None
+
     ids, kps_all, scores_all, found_all = [], [], [], []
-    for idx, frame in tqdm(video.iter_frames(), total=video.frame_count, desc=f"Sapiens on {video.path.name}"):
-        if idx % cfg.frame_stride:
-            continue
-        k, s, f = estimator(frame)
-        ids.append(idx); kps_all.append(k); scores_all.append(s); found_all.append(f)
+    batch = []
+
+    def flush():
+        k, s = est.keypoints([b[1] for b in batch], [b[2] for b in batch])
+        for (i, _, _, f), kk, ss in zip(batch, k, s):
+            ids.append(i); kps_all.append(kk); scores_all.append(ss); found_all.append(f)
+        batch.clear()
+
+    total = -(-video.frame_count // cfg.frame_stride)
+    for item in tqdm(_background(detect_and_crop(), cfg.prefetch), total=total, desc=f"Sapiens on {video.path.name}"):
+        batch.append(item)
+        if len(batch) == cfg.batch_size:
+            flush()
+    if batch:
+        flush()
     data = dict(frame_ids=np.array(ids), keypoints=np.stack(kps_all), scores=np.stack(scores_all),
                 found=np.array(found_all))
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -168,7 +290,7 @@ def run_pose(paths, cfg: PoseConfig = None):
     """Step 1 for several videos (one model load for all of them). Returns [(Video, pose dict)]."""
     cfg = cfg or PoseConfig()
     videos = [Video(p) for p in paths]
-    need = [v for v in videos if cfg.force_recompute or not cache_file(v, cfg).exists()]
+    need = [v for v in videos if find_cache(v, cfg) is None]
     estimator = PoseEstimator(cfg) if need else None
     out = []
     for v in videos:
