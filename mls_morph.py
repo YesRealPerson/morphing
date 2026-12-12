@@ -20,11 +20,13 @@ import numpy as np
 from tqdm.auto import tqdm
 
 import draw_utils as du
+from bn_lines import drop_bad_lines
+from delaunay_warp import draw_mesh, point_handles
 from morph_flow import FlowAligner
 from morph_handles import build_morph_lines, frame_layers, seg_overlay
-from morph_plan import (MorphConfig, Pair, bone_fraction, build_transition_plan, geometry_weight, mls_morph_pair,
+from morph_plan import (WARPS, MorphConfig, Pair, bone_fraction, build_transition_plan, geometry_weight, mls_morph_pair,
                         prepare, tag)
-from morph_scene import build_scene, center_crop, compose_full_frame, follow_path, frame_alphas
+from morph_scene import build_scene, center_crop, clean_edges, compose_full_frame, follow_path, frame_alphas
 from video_io import even_crop, open_writer, pair_output_dir
 from video_pose import PoseConfig, oriented, run_pose
 
@@ -43,6 +45,11 @@ def load_matches(path):
 def default_overlap(matches, cfg: MorphConfig):
     """Blend length in processed frames: cfg.overlap, or the matched sequence length + 2."""
     return cfg.overlap or matches["settings"]["num_frame_seq"] + 2
+
+
+def blend_overlap(blend_sec, fps, stride):
+    """Blend length in processed frames for a blend of blend_sec seconds (None: None, i.e. the default)."""
+    return None if blend_sec is None else max(2, int(round(blend_sec * fps / stride)) + 1)
 
 
 def get_fit(matches, rank):
@@ -65,6 +72,11 @@ def prepare_morph(pair: Pair, frame_a, frame_b, cfg: MorphConfig, overlap, label
     plan = build_transition_plan(pair, frame_a, frame_b, cfg, overlap)
     plan["labels"] = labels
     handles = build_morph_lines(plan)
+    if cfg.warp == "beier-neely":
+        handles = drop_bad_lines(handles)
+    elif cfg.warp == "delaunay":
+        g = [geometry_weight(float(t), cfg.geom_ramp) for t in plan["w_b"]]
+        handles = point_handles(handles, g, cfg.out_size[::-1])
     if cfg.full:
         plan["scene"] = build_scene(plan)
         if cfg.output == "center" and cfg.center_follow:
@@ -126,12 +138,13 @@ def render_morph(plan, handles, out, warps_path=None, n_preview=5, context=None,
             lay_a, lay_b = frame_layers(handles, k)
             if cfg.full:
                 pa, pb = frame_alphas(plan, handles, frame_a, idx, frame_b, idx_b)
-                fa = np.dstack([prepare(frame_a, idx, "A", plan, cv2.BORDER_REPLICATE), prepare(pa, idx, "A", plan)])
-                fb = np.dstack([prepare(frame_b, idx_b, "B", plan, cv2.BORDER_REPLICATE), prepare(pb, idx_b, "B", plan)])
+                (ca, ma), (cb, mb) = (clean_edges(f, m, cfg.edge_clean) for f, m in ((frame_a, pa), (frame_b, pb)))
+                fa = np.dstack([prepare(ca, idx, "A", plan, cv2.BORDER_REPLICATE), prepare(ma, idx, "A", plan)])
+                fb = np.dstack([prepare(cb, idx_b, "B", plan, cv2.BORDER_REPLICATE), prepare(mb, idx_b, "B", plan)])
             else:
                 fa, fb = prepare(frame_a, idx, "A", plan), prepare(frame_b, idx_b, "B", plan)
             img, warp_a, warp_b, lt = mls_morph_pair(fa, fb, lines_a[k], lines_b[k], t, cfg.mls_step, cfg.geom_ramp,
-                                                     lay_a, lay_b, aligner, cfg.dissolve_window, cfg.dissolve_bands)
+                                                     lay_a, lay_b, aligner, cfg.dissolve_window, cfg.dissolve_bands, cfg.warp)
             if cfg.full:
                 img = fin(compose_full_frame(img, (frame_a, pa), (frame_b, pb), idx, idx_b, k, t,
                                              geometry_weight(t, cfg.geom_ramp), plan), idx)
@@ -139,7 +152,8 @@ def render_morph(plan, handles, out, warps_path=None, n_preview=5, context=None,
             if k in preview_k:
                 previews.append((k, t, img.copy(), warp_a, warp_b, lt))
             if warp_writer is not None:
-                warp_writer.append_data(np.hstack([du.draw_lines(warp_a, lt), du.draw_lines(warp_b, lt)]))
+                draw = (lambda f, l: draw_mesh(f, l, lay_a)) if cfg.warp == "delaunay" else du.draw_lines
+                warp_writer.append_data(np.hstack([draw(warp_a, lt), draw(warp_b, lt)]))
             emit(tag(img, lab_m, plan))
         n_rest = (vb.frame_count if stop_b is None else min(stop_b, vb.frame_count)) - b0 - n
         for idx_b, frame_b in tqdm(gen_b, total=max(n_rest, 0), desc="MLS morph: rest of B"):
@@ -299,6 +313,21 @@ def previews_figure(previews):
     return fig
 
 
+def add_edge_args(ap):
+    """Add the person-mask and cut-out edge options to a parser; returns the MorphConfig fields they set."""
+    ap.add_argument("--seg-box", default=MorphConfig.seg_box, choices=["frame", "fixed"],
+                    help="box given to the segmentation: fitted to each frame, or one for the whole blend")
+    edge = {"seg_smooth_mask": "average the person mask over this many frames on each side (0 = off)",
+            "seg_fill_below": "fill mask holes from Mask R-CNN below this keypoint coverage (1.01 = always)",
+            "edge_clean": "trim the cut-out by this many px and continue its edge colours outwards (0 = off)",
+            "bg_dilate": "px around the subject also removed from the background",
+            "paste_dilate": "px the pasted cut-out is grown by", "paste_feather": "blur (px) of the pasted cut-out's edge"}
+    for name, text in edge.items():
+        ap.add_argument("--" + name.replace("_", "-"), default=getattr(MorphConfig, name), help=text,
+                        type=float if name in ("seg_fill_below", "paste_feather") else int)
+    return ["seg_box", *edge]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video_a"); ap.add_argument("video_b")
@@ -317,29 +346,39 @@ def main(argv=None):
     ap.add_argument("--background", default=MorphConfig.background_mode, choices=["inpaint", "plate"])
     ap.add_argument("--align-cameras", action="store_true", help='"plate": align the two framings')
     ap.add_argument("--no-arm-layers", action="store_true", help="do not warp forearms + hands as separate layers")
+    ap.add_argument("--warp", default=MorphConfig.warp, choices=list(WARPS),
+                    help="beier-neely and delaunay add their name to the output names")
     ap.add_argument("--no-flow", action="store_true", help="skip the optical-flow alignment before the dissolve")
     ap.add_argument("--dissolve-window", type=float, default=MorphConfig.dissolve_window,
                     help="fraction of the blend the colours switch over (1 = linear over the whole blend)")
     ap.add_argument("--dissolve-bands", type=int, default=MorphConfig.dissolve_bands,
                     help="pyramid bands of the dissolve (1 = single band)")
+    ap.add_argument("--blend-sec", type=float, default=None,
+                    help="length of the morph in seconds of video A (default: the matched sequence length + 2 frames)")
     ap.add_argument("--warps", action="store_true", help="also write the side-by-side warps video")
-    ap.add_argument("--model-size", default=PoseConfig.model_size)
+    ap.add_argument("--model-size", default=PoseConfig.model_size, help="Sapiens pose size; v2-<size> for Sapiens2")
+    ap.add_argument("--seg-model-size", default=MorphConfig.seg_model_size,
+                    help="Sapiens segmentation size; v2-<size> for Sapiens2")
+    edge = add_edge_args(ap)
     ap.add_argument("--stride", type=int, default=PoseConfig.frame_stride)
     args = ap.parse_args(argv)
     out_dir = pair_output_dir(args.video_a, args.video_b)
     matches = load_matches(args.matches or out_dir / "matches.json")
     pair = load_pair(args.video_a, args.video_b, PoseConfig(model_size=args.model_size, frame_stride=args.stride))
-    cfg = MorphConfig(output=args.output, seg_handles=args.seg_handles, background_mode=args.background,
-                      align_cameras=args.align_cameras, use_arm_layers=not args.no_arm_layers,
+    cfg = MorphConfig(**{name: getattr(args, name) for name in edge},
+                      warp=args.warp, output=args.output, seg_handles=args.seg_handles, seg_model_size=args.seg_model_size,
+                      background_mode=args.background, align_cameras=args.align_cameras, use_arm_layers=not args.no_arm_layers,
                       flow_align=not args.no_flow, dissolve_window=args.dissolve_window,
-                      dissolve_bands=args.dissolve_bands)
+                      dissolve_bands=args.dissolve_bands,
+                      overlap=blend_overlap(args.blend_sec, pair.video_a.fps, pair.frame_stride))
+    sfx = "" if args.warp == "mls" else f"_{args.warp}"
     if args.composite:
-        make_composite(pair, matches, cfg, out_dir / "composite_mls_morph.mp4", n=args.composite,
+        make_composite(pair, matches, cfg, out_dir / f"composite_mls_morph{sfx}.mp4", n=args.composite,
                        context_sec=2.0 if args.context is None else args.context)
     else:
         ctx = None if args.context is None else int(round(args.context * pair.video_a.fps))
-        morph_fit(pair, matches, args.rank, cfg, out_dir / f"rank{args.rank}_mls_morph.mp4",
-                  out_dir / f"rank{args.rank}_mls_warps.mp4" if args.warps else None, ctx, clip_sec=args.clip)
+        morph_fit(pair, matches, args.rank, cfg, out_dir / f"rank{args.rank}_mls_morph{sfx}.mp4",
+                  out_dir / f"rank{args.rank}_mls_warps{sfx}.mp4" if args.warps else None, ctx, clip_sec=args.clip)
 
 
 if __name__ == "__main__":

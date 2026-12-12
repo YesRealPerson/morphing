@@ -10,7 +10,7 @@ distances, subject to:
     ends (for the first video, after its start). The last video also plays at least that long after its blend;
   - every blend fits inside both of its videos.
 With --fixed-order, the videos are visited in the order given. Otherwise the order is optimized as well, by exact
-dynamic programming over subsets (up to 8 videos). The result goes to outputs/chain__<v1>__<v2>__.../chain.json,
+dynamic programming over subsets (up to 12 videos; on the GPU when there is one). The result goes to outputs/chain__<v1>__<v2>__.../chain.json,
 which chain_morph.py renders.
 """
 import argparse
@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
+import torch
 
 from pose_matching import MatchConfig, _num, distance_matrices, sequence_scores, write_matches
 from video_pose import PoseConfig, mirror_pose, run_pose
@@ -71,7 +72,10 @@ def pair_sequence_scores(videos, poses, cfg: MatchConfig):
 
 
 def _min_plus(r, S, budget=2 ** 24):
-    """out[j] = min_i r[i] + S[i, j] and its argmin i (-1 where no finite value), in column blocks."""
+    """out[j] = min_i r[i] + S[i, j] and its argmin i (-1 where no finite value), in column blocks. S is a numpy
+    array or a torch tensor (then computed on its device)."""
+    if isinstance(S, torch.Tensor):
+        return _min_plus_torch(r, S, 4 * budget)
     out = np.full(S.shape[1], np.inf, dtype=np.float32)
     arg = np.full(S.shape[1], -1, dtype=np.int32)
     rows = np.flatnonzero(np.isfinite(r))
@@ -101,12 +105,36 @@ def _ready(E, gap):
     return R, arg
 
 
+
+def _min_plus_torch(r, S, budget):
+    out = np.full(S.shape[1], np.inf, dtype=np.float32)
+    arg = np.full(S.shape[1], -1, dtype=np.int32)
+    rows_np = np.flatnonzero(np.isfinite(r))
+    if len(rows_np) == 0:
+        return out, arg
+    rows = torch.from_numpy(rows_np).to(S.device)
+    rr = torch.from_numpy(np.ascontiguousarray(r[rows_np], dtype=np.float32)).to(S.device)[:, None]
+    step = max(1, budget // len(rows_np))
+    vals, args = [], []
+    for c0 in range(0, S.shape[1], step):
+        v, k = (S[rows, c0:c0 + step] + rr).min(0)
+        vals.append(v)
+        args.append(rows[k])
+    out = torch.cat(vals).cpu().numpy()
+    arg = torch.cat(args).cpu().numpy().astype(np.int32)
+    arg[~np.isfinite(out)] = -1
+    return out, arg
+
 class _Chain:
     """Dynamic programming over (videos visited, current video and its orientation, frame the current video was
     entered at). Orientation 1 = the video plays flipped left-right; a cut's distance depends on whether its two
     videos have the same orientation."""
 
     def __init__(self, videos, poses, S, ccfg: ChainConfig, overlap, stride, mirror):
+        # the search is almost all min-plus products. For long videos the GPU is ~60x faster (11 skating programs at
+        # stride 2: ~20 min instead of ~20 h); for short clips its per-call overhead makes it slower than numpy.
+        if torch.cuda.is_available() and np.mean([m.size for m in S.values()]) > 4e6:
+            S = {k: torch.from_numpy(v).cuda() for k, v in S.items()}
         self.S, self.n = S, len(videos)
         self.orients = (0, 1) if mirror else (0,)
         n_blend = (overlap - 1) * stride + 1
@@ -273,6 +301,8 @@ def main(argv=None):
     ap.add_argument("--scale-weight", type=float, default=MatchConfig.scale_weight)
     ap.add_argument("--velocity", action="store_true", help="add the velocity term")
     ap.add_argument("--no-mirror", action="store_true", help="do not try videos flipped left-right")
+    ap.add_argument("--blend-sec", type=float, default=None,
+                    help="length of each morph in seconds of the first video (default: --seq + 2 processed frames)")
     ap.add_argument("--name", default=None, help="output folder name under outputs/ (default chain__<v1>__<v2>__...)")
     ap.add_argument("--out", default=None, help="chain.json path (default outputs/<name>/chain.json)")
     args = ap.parse_args(argv)
@@ -282,7 +312,9 @@ def main(argv=None):
     loaded = run_pose(args.videos, pose_cfg)
     cfg = MatchConfig(num_frame_seq=args.seq, position_weight=args.position_weight, scale_weight=args.scale_weight,
                       use_velocity=args.velocity, allow_mirror=not args.no_mirror)
-    ccfg = ChainConfig(min_segment_sec=args.min_segment, fixed_order=args.fixed_order)
+    overlap = (None if args.blend_sec is None
+               else max(2, int(round(args.blend_sec * loaded[0][0].fps / pose_cfg.frame_stride)) + 1))
+    ccfg = ChainConfig(min_segment_sec=args.min_segment, fixed_order=args.fixed_order, overlap=overlap)
     chain = match_chain([v for v, _ in loaded], [p for _, p in loaded], cfg, ccfg, pose_cfg)
     out = Path(args.out) if args.out else chain_output_dir(args.videos, name=args.name) / "chain.json"
     write_matches(chain, out)

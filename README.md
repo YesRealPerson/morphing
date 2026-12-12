@@ -44,7 +44,7 @@ Each step runs the earlier steps' work it needs. Poses come from the cache when 
 
 ### Step 1: Pose (`video_pose.py`)
 
-Each frame goes through a Faster R-CNN person detector, which keeps the largest person, and then the Sapiens Goliath pose model (308 keypoints). Decoding, detection and Sapiens run as overlapping stages. Results are cached as `cache/<video>_<hash>_sapiens<size>_s<stride>[_fp16].npz` (fp32 caches have no suffix; a cache of another precision is used if there is none of the configured one), with the following arrays:
+Each frame goes through a Faster R-CNN person detector, which keeps the largest person, and then the Sapiens Goliath pose model (308 keypoints). Decoding, detection and Sapiens run as overlapping stages. Results are cached as `cache/<video>_<hash>_sapiens<size>_s<stride>[_fp16].npz` (fp32 caches have no suffix; a cache of another precision is used if there is none of the configured one, and a stride-k run takes every k-th frame of a finer cache), with the following arrays:
 
 | Array | Contents |
 |---|---|
@@ -108,6 +108,7 @@ Main settings are in `MorphConfig`:
 |---|---|---|
 | `output` | `"full"` | `"full"`: whole frames. `"center"`: a `center_crop_size` crop that follows the subject, so they stay put in the frame. `"crop"`: the subject crop only. |
 | `seg_handles` | `"parts+rays"` | Handles from the segmentation, on top of the skeleton bones. `"parts"`: the silhouette outline split by body part and by side of the part's bone (skin and shoe labels name the part; clothing goes to the nearest bone), matched side by side between A and B. `"rays"`: handles where rays out from the bones hit the segmentation edge. `"outline"`: the outline cut into arcs between anchors (head top, shoulders, hands, hips, feet, elbows, knees) in cyclic order; it folds when a limb crosses the body. `"none"`: skeleton only. Combine kinds with `+`; `"both"` = `"outline+rays"`. |
+| `warp` | `"mls"` | `"mls"`: rigid line MLS. `"beier-neely"`: Beier–Neely line warp. `"delaunay"`: the line handles become points, the in-between points are triangulated (Delaunay) and each triangle is warped affinely; points that would fold the mesh are dropped. Command line: `--warp`. |
 | `use_arm_layers` | `True` | Cut out each forearm and hand and warp it as a separate layer over the body. This avoids the torn, doubled hand you get when a hand slides across the body. |
 | `flow_align` | `True` | After the line warp, estimate dense optical flow (RAFT) between the two warped frames and move each part of the way along it, so leftover offsets in clothing, hair and edges line up before the dissolve. Only flow that is inside the person, consistent forward and backward, and under `flow_max_frac` of the height is used. |
 | `dissolve_window` | `0.75` | The colours switch from A to B over this fraction of the blend, centred, on a smoothstep; the shape still moves over the whole blend. `1` is the plain linear dissolve. Shorter shows a double image for fewer frames. |
@@ -115,7 +116,9 @@ Main settings are in `MorphConfig`:
 | `background_mode` | `"inpaint"` | `"inpaint"`: each frame with the subject inpainted; works with a moving camera. `"plate"`: a clean background plate (median over time) plus a shadow alpha; cleaner with a tripod. |
 | `align_cameras` | `False` | `"plate"` only: align A's and B's framing on a fitted horizon or baseboard line. |
 | `seg_box_padding` | `2.5` | Context around the subject given to the segmentation model. Below about 2, patterned clothing tends to get labelled background. |
-| `overlap` | `None` | Blend length in processed frames. `None` is the sequence length + 2. |
+| `seg_fill_below` | `0.9` | Sapiens sometimes labels whole garments background (a white tracksuit in a pale room, a black jacket on a dark stage). If it covers less than this fraction of the body keypoints in any blend frame, the holes are filled from a Mask R-CNN person mask. `0` = never. |
+| `overlap` | `None` | Blend length in processed frames. `None` is the sequence length + 2. On the command line, `--blend-sec` (in `mls_morph.py` and `chain_matching.py`) sets it in seconds instead; at 60 fps the default is only 0.2 s. |
+| `kp_smooth` | `1.5` | Temporal smoothing of the keypoints before the line handles are built: Gaussian sigma in frames, each frame weighted by its confidence, using frames around the blend as well. `0` = off. |
 | `mls_step` | `4` | MLS grid spacing in pixels. `1` is exact but about 16× slower. |
 
 **Outline handles** split the silhouette outline at anchors that exist in both videos:
@@ -157,6 +160,7 @@ A chain plays every video once. The first plays from its start, each cut morphs 
 | [chain_matching.py](chain_matching.py) | Step 2 for N videos: `ChainConfig`, `match_chain` (best order and cuts), `chain.json`. |
 | [chain_morph.py](chain_morph.py) | Step 3 for N videos: `morph_chain` renders a chain, with a clip per cut. |
 | [mls_lines.py](mls_lines.py) | `rigid_mls_lines`: rigid MLS with line segments, using the closed-form integrals of the paper's Appendix B. |
+| [delaunay_warp.py](delaunay_warp.py) | `delaunay_points`: triangle-mesh warp; `point_handles` picks its points from the line handles. |
 | [morph_plan.py](morph_plan.py) | `MorphConfig`, `Pair`, transition plans, subject crops, keypoint tracks and the layered warp and dissolve. |
 | [morph_handles.py](morph_handles.py) | Line handles: skeleton, segmentation (outline and rays), fingertips and arm layers. |
 | [morph_scene.py](morph_scene.py) | Backgrounds (inpaint or plate), camera alignment, subject alpha and shadow, and pasting the morphed subject. |
@@ -205,6 +209,7 @@ Earlier work, not needed by the video pipeline:
 | File | Contents |
 |---|---|
 | `morph.ipynb`, `face_lines.py`, `examples/` | Beier–Neely image morphing and its feature lines (below). |
+| `video_beier_neely.py` | The Beier–Neely `warp` and `morph` from `morph.ipynb` on a pair of walking videos, with lines from the pose and segmentation. Run `python old/video_beier_neely.py` from the repo root; writes `beier_neely_morph.mp4` and `beier_neely_demo.mp4` to `outputs/<A>__<B>/`. |
 | `rigidmlspoint.ipynb`, `rigidmlslines.ipynb` | Rigid MLS with points and with line segments on the `examples/fullbody` images. |
 | `video_morph.ipynb` | The development notebook the pipeline modules were taken from, with step-by-step explanations and extra previews (jump cuts, fade and dissolve transitions). |
 | `frame_matching.ipynb` | The original frame-matching notebook (it points at an `input/` folder that no longer exists). |

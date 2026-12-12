@@ -4,6 +4,8 @@ from dataclasses import dataclass, field, replace
 import cv2
 import numpy as np
 
+from bn_lines import beier_neely_lines
+from delaunay_warp import delaunay_points
 from mls_lines import rigid_mls_lines
 from video_io import draw_label, even_crop
 from video_pose import GOLIATH_BODY, SKELETON_IDX, SKELETON_NAMES
@@ -35,10 +37,12 @@ class MorphConfig:
                                           # the whole blend; a shorter window shows a double image for fewer frames
     dissolve_bands: int = 4               # > 1: Laplacian pyramid levels; the finest switches over dissolve_window,
                                           # coarser ones over longer windows up to the whole blend
+    warp: str = "mls"                     # "mls" (rigid line MLS) | "beier-neely" | "delaunay" (triangle mesh)
     mls_step: int = 4                     # MLS grid spacing in px (1 = exact, much slower)
     conf: float = 0.3                     # keypoint confidence for a bone to count as reliable in a frame
     line_fraction: float = 0.8            # bone must be reliable in this fraction of the blend frames of A and B
-    kp_smooth: int = 3                    # temporal smoothing of keypoints (frames)
+    kp_smooth: float = 1.5                # temporal smoothing of keypoints: Gaussian sigma in frames, each frame
+                                          # weighted by its confidence; frames around the blend are used too (0 = off)
     conf_threshold: float = 0.3           # keypoint confidence used for subject tracks / boxes
     # ---- residual optical-flow alignment (morph_flow.py) ----
     flow_align: bool = True               # after the line warp, align the two frames with RAFT flow before dissolving
@@ -51,8 +55,14 @@ class MorphConfig:
     seg_handles: str = "parts+rays"       # "none": skeleton bones only | "outline": silhouette outline handles
                                           # | "rays": bone-profile + head rays | "parts": outline split by body
                                           # part and bone side | "both" (= "outline+rays"); kinds join with "+"
-    seg_model_size: str = "1b"            # sapiens_seg.py checkpoint: "0.3b" | "0.6b" | "1b"
+    seg_model_size: str = "1b"            # Sapiens size: "0.3b" | "0.6b" | "1b", or Sapiens2: "v2-0.4b" |
+                                          # "v2-0.8b" | "v2-1b" | "v2-5b"
     seg_box_padding: float = 2.5          # segment a box this much larger than the keypoints (the model needs context)
+    seg_box: str = "frame"                # "frame": box fitted to each frame's keypoints | "fixed": one box for the whole blend
+    seg_smooth_mask: int = 0              # average the person mask over this many frames on each side, moved along the
+                                          # optical flow (steadier silhouette; 0 = off)
+    seg_fill_below: float = 0.9           # if Sapiens covers less of the body keypoints than this in any frame, fill the
+                                          # holes from a Mask R-CNN person mask (0 = never)
     seg_include_legs: bool = False        # "rays": also profile the legs
     seg_head_angles: tuple = tuple(np.linspace(-105, 105, 9))  # "rays": head rays, degrees from neck -> head
     seg_valid_fraction: float = 0.6       # a handle must be found in this fraction of the blend frames of A and B
@@ -75,6 +85,8 @@ class MorphConfig:
     shadow_lo: float = 8                  # "plate": darker-than-plate (grey levels) where the shadow alpha starts ...
     shadow_hi: float = 24                 # ... and where it reaches 1
     horizon_search: tuple = (0.5, 1.0)    # "plate": rows (fraction of height) searched for the baseboard edge
+    edge_clean: int = 0                   # shrink the cut-out by this many px and continue its edge colours outwards, so
+                                          # no rim of the old background is pasted with it (0 = off)
     paste_dilate: int = 5                 # grow the pasted subject's alpha by this many px ...
     paste_feather: int = 25               # ... then blur it with this Gaussian sigma (px)
 
@@ -181,6 +193,12 @@ def to_output_coords(pts, idx, which, plan):
     return pts * M[0, 0] + M[:, 2]
 
 
+def crop_to_frame(pts, idx, which, plan):
+    """Inverse of to_output_coords: crop coordinates -> frame pixels."""
+    M, _ = _crop_matrix(plan, which, idx)
+    return (pts - M[:, 2]) / M[0, 0]
+
+
 def tag(img, text, plan):
     return draw_label(img, text) if plan["cfg"].label_segments and text else img
 
@@ -201,18 +219,28 @@ def build_transition_plan(pair: Pair, frame_a, frame_b, cfg: MorphConfig, overla
 
 
 # ---------------- keypoint tracks and skeleton handles ----------------
-def keypoint_track(pose, frames, window):
-    """Keypoints (F, K, 2) and scores (F, K) at every frame index in `frames` (interpolated across stride gaps),
-    positions smoothed over `window` frames."""
+def keypoint_track(pose, frames, sigma):
+    """Keypoints (F, K, 2) and scores (F, K) at every frame index in `frames` (interpolated across stride gaps).
+    Positions are smoothed over time with a Gaussian of `sigma` frames in which each frame counts in proportion to
+    its confidence, so a low-confidence glitch barely moves the track. Frames up to 3 sigma before and after
+    `frames` are included, so the first and last frames are smoothed like the rest. Scores are not smoothed."""
     ids = pose["frame_ids"]
     kp, sc = pose["keypoints"].astype(np.float64), pose["scores"].astype(np.float64)
+    frames = np.asarray(frames)
+    pad = int(np.ceil(3 * sigma)) if sigma > 0 else 0
+    ext = np.arange(frames[0] - pad, frames[-1] + pad + 1)
+    ext = ext[(ext >= ids[0]) & (ext <= ids[-1])] if len(ids) else ext        # only frames the video has
     K = kp.shape[1]
+    scores = np.stack([np.interp(frames, ids, sc[:, j]) for j in range(K)], 1)
+    if pad == 0 or len(ext) == 0:
+        pts = np.stack([np.stack([np.interp(frames, ids, kp[:, j, c]) for c in range(2)], -1) for j in range(K)], 1)
+        return pts, scores
+    x = np.stack([np.stack([np.interp(ext, ids, kp[:, j, c]) for c in range(2)], -1) for j in range(K)], 1)
+    w = np.maximum(np.stack([np.interp(ext, ids, sc[:, j]) for j in range(K)], 1), 1e-3)   # (E, K)
     pts = np.empty((len(frames), K, 2))
-    scores = np.empty((len(frames), K))
-    for j in range(K):
-        scores[:, j] = np.interp(frames, ids, sc[:, j])
-        for c in range(2):
-            pts[:, j, c] = smooth(np.interp(frames, ids, kp[:, j, c]), window)
+    for f, fr in enumerate(frames):
+        g = np.exp(-0.5 * ((ext - fr) / sigma) ** 2)[:, None] * w                       # (E, K)
+        pts[f] = (g[..., None] * x).sum(0) / g.sum(0)[:, None]
     return pts, scores
 
 
@@ -239,17 +267,21 @@ def _remap(img, m):
     return cv2.remap(img, m[..., 0], m[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
 
 
-def warp_layered(img, l_src, lt, layers, step):
+WARPS = {"mls": rigid_mls_lines, "beier-neely": beier_neely_lines, "delaunay": delaunay_points}
+
+
+def warp_layered(img, l_src, lt, layers, step, warp="mls"):
     """Backward-warp `img` from its own lines l_src onto the target lines lt.
 
-    layers: [] for one MLS warp of the whole image, or [(line indices, alpha mask (H, W) in [0, 1])] for parts cut
+    warp: a key of WARPS. layers: [] for one warp of the whole image, or [(line indices, alpha mask (H, W) in [0, 1])] for parts cut
     out and warped separately (arm layers): the body is warped with the remaining lines after the cut-out regions
     are inpainted, and each layer is warped with only its own lines and composited on top."""
     if np.allclose(l_src, lt, atol=1e-3):
         return img                                              # identity warp
+    field = WARPS[warp]
     h, w = img.shape[:2]
     if not layers:
-        return _remap(img, rigid_mls_lines(lt, l_src, (h, w), step))
+        return _remap(img, field(lt, l_src, (h, w), step))
     layer_idx = np.concatenate([sel for sel, _ in layers])
     body_sel = np.setdiff1d(np.arange(len(lt)), layer_idx)
     hole = (np.max([m for _, m in layers], axis=0) > 0.05).astype(np.uint8)
@@ -257,9 +289,9 @@ def warp_layered(img, l_src, lt, layers, step):
     body = cv2.inpaint(np.ascontiguousarray(img[..., :3]), hole, 7, cv2.INPAINT_TELEA)
     if img.shape[2] == 4:                                       # RGBA: inpaint the alpha too
         body = np.dstack([body, cv2.inpaint(np.ascontiguousarray(img[..., 3]), hole, 7, cv2.INPAINT_TELEA)])
-    out = _remap(body, rigid_mls_lines(lt[body_sel], l_src[body_sel], (h, w), step)).astype(np.float32)
+    out = _remap(body, field(lt[body_sel], l_src[body_sel], (h, w), step)).astype(np.float32)
     for sel, mask in layers:
-        m = rigid_mls_lines(lt[sel], l_src[sel], (h, w), step)
+        m = field(lt[sel], l_src[sel], (h, w), step)
         alpha = cv2.remap(mask, m[..., 0], m[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
         out = alpha[..., None] * _remap(img, m).astype(np.float32) + (1 - alpha[..., None]) * out
     return np.clip(out, 0, 255).astype(np.uint8)
@@ -336,14 +368,15 @@ def blend_layers(wa, wb, t, window, bands):
     return np.clip(rgb * 255, 0, 255).astype(np.uint8)
 
 
-def mls_morph_pair(fa, fb, la, lb, t, step, ramp=1.0, layers_a=(), layers_b=(), aligner=None, window=1.0, bands=1):
+def mls_morph_pair(fa, fb, la, lb, t, step, ramp=1.0, layers_a=(), layers_b=(), aligner=None, window=1.0, bands=1,
+                   warp="mls"):
     """One morph frame: both frames warped onto the in-between lines (1-g) la + g lb, optionally aligned with each
     other by optical flow (aligner: morph_flow.FlowAligner), then dissolved with t (blend_layers: window, bands).
     Returns (morph, warp_a, warp_b, target lines); warp_a / warp_b are the layers that were dissolved."""
     g = geometry_weight(t, ramp)
     lt = (1 - g) * la + g * lb
-    warp_a = warp_layered(fa, la, lt, list(layers_a), step)
-    warp_b = warp_layered(fb, lb, lt, list(layers_b), step)
+    warp_a = warp_layered(fa, la, lt, list(layers_a), step, warp)
+    warp_b = warp_layered(fb, lb, lt, list(layers_b), step, warp)
     if aligner is not None and 0 < t < 1:
         warp_a, warp_b = aligner.align(warp_a, warp_b, g)
     return blend_layers(warp_a, warp_b, t, window, bands), warp_a, warp_b, lt

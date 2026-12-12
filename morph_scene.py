@@ -141,6 +141,21 @@ def person_alpha(labels):
     return ((labels != 0) * 255).astype(np.uint8)
 
 
+def clean_edges(frame, alpha, px, reach=40):
+    """(frame, alpha) with the cut-out shrunk by px and its edge colours continued `reach` px outwards, so that soft
+    or slightly wrong edges show the subject's own colours instead of a rim of its background."""
+    core = cv2.erode((alpha > 127).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1,) * 2))
+    if px <= 0 or not core.any():
+        return frame, alpha
+    d, near = cv2.distanceTransformWithLabels(1 - core, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    lut = np.zeros((near.max() + 1, 3), np.uint8)
+    lut[near[core > 0]] = frame[core > 0]
+    band = (d > 0) & (d <= reach)
+    out = frame.copy()
+    out[band] = lut[near[band]]
+    return out, core * np.uint8(255)
+
+
 def plate_in(scene, which, idx, C=np.eye(3)):
     """The clean plate of video `which` resampled through C (3x3, output pixels -> that video's frame idx)."""
     plate = scene["plate_a"] if which == "A" else scene["plate_b"]

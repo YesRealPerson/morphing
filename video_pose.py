@@ -10,6 +10,7 @@ precision is used when there is none of the configured one.
 """
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import queue
 import threading
@@ -21,6 +22,7 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
+import sapiens2
 from video_io import Video, even_crop, open_writer, pair_output_dir
 
 # ---- Goliath keypoint indices used by this project ----
@@ -70,6 +72,20 @@ def mirror_pose(pose, width):
     return dict(pose, keypoints=kps, scores=pose["scores"][:, GOLIATH_MIRROR])
 
 
+def swap_arms(pose):
+    """The pose sequence with the left and right arms (shoulders to fingertips) exchanged, for morphing a raised left
+    arm into a raised right one. morph_handles.segment_frames exchanges the arm labels of such a pose as well."""
+    from sapiens_keypoints import GOLIATH_KEYPOINTS as names
+    other = {"eye", "ear", "hip", "knee", "ankle", "toe", "heel"}
+    perm = np.arange(len(names))
+    for i, n in enumerate(names):
+        t = n.split("_")
+        if t[0] in ("left", "right") and not other & set(t):
+            perm[i] = GOLIATH_MIRROR[i]
+    return dict(pose, keypoints=pose["keypoints"][:, perm], scores=pose["scores"][:, perm],
+                arms_swapped=not pose.get("arms_swapped", False))
+
+
 class MirroredVideo(Video):
     """A Video whose frames come out flipped left-right (same path, size and timing)."""
 
@@ -97,7 +113,8 @@ _STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
 
 @dataclass
 class PoseConfig:
-    model_size: str = "0.3b"        # Sapiens size: "0.3b" | "0.6b" | "1b" | "2b"
+    model_size: str = "0.3b"        # Sapiens size: "0.3b" | "0.6b" | "1b", or Sapiens2: "v2-0.4b" |
+                                    # "v2-0.8b" | "v2-1b" | "v2-5b"
     precision: str = "fp16"         # Sapiens weights: "fp16" | "bf16" | "fp32" (fp32 on CPU). fp16 is ~3.5x faster
                                     # than fp32; 97% of keypoints come out identical, the rest are near-ties
     batch_size: int = 1             # crops per Sapiens call. Larger batches are no faster (one 1024x768 crop already
@@ -115,29 +132,36 @@ class PoseConfig:
 
 
 class PoseEstimator:
-    """Faster R-CNN person detector + Sapiens Goliath pose (TorchScript build from Hugging Face)."""
+    """Faster R-CNN person detector + Sapiens Goliath pose (v1 TorchScript build or Sapiens2, from Hugging Face)."""
 
     def __init__(self, cfg: PoseConfig):
-        from huggingface_hub import hf_hub_download, list_repo_files
         from torchvision.models.detection import FasterRCNN_ResNet50_FPN_Weights, fasterrcnn_resnet50_fpn
 
         self.cfg = cfg
         self.device = cfg.resolved_device()
         self.precision = cfg.precision if self.device == "cuda" else "fp32"
         self.dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(self.precision, torch.float32)
-        repo_id = f"facebook/sapiens-pose-{cfg.model_size}-torchscript"
-        files = [f for f in list_repo_files(repo_id) if f.endswith((".pt2", ".pt"))]
-        if not files:
-            raise RuntimeError(f"No TorchScript checkpoint found in {repo_id}")
-        self.model = torch.jit.load(hf_hub_download(repo_id, files[0]), map_location=self.device).eval()
-        if self.dtype == torch.float16:      # cast the weights: autocast does not reach into a TorchScript graph
-            self.model.half()
-        elif self.dtype == torch.bfloat16:
-            self.model.bfloat16()
+        if sapiens2.is_v2(cfg.model_size):
+            self.model = sapiens2.load("pose", cfg.model_size, self.device, self.dtype)
+        else:
+            self.model = self._load_v1(cfg.model_size)
         self.detector = fasterrcnn_resnet50_fpn(weights=FasterRCNN_ResNet50_FPN_Weights.DEFAULT).to(self.device).eval()
         self.mean = torch.tensor(_MEAN, device=self.device).view(1, 3, 1, 1)
         self.std = torch.tensor(_STD, device=self.device).view(1, 3, 1, 1)
-        print(f"Loaded {repo_id} / {files[0]} on {self.device} ({self.precision})")
+        print(f"Loaded Sapiens pose {cfg.model_size} on {self.device} ({self.precision})")
+
+    def _load_v1(self, size):
+        from huggingface_hub import hf_hub_download, list_repo_files
+        repo_id = f"facebook/sapiens-pose-{size}-torchscript"
+        files = [f for f in list_repo_files(repo_id) if f.endswith((".pt2", ".pt"))]
+        if not files:
+            raise RuntimeError(f"No TorchScript checkpoint found in {repo_id}")
+        model = torch.jit.load(hf_hub_download(repo_id, files[0]), map_location=self.device).eval()
+        if self.dtype == torch.float16:      # cast the weights: autocast does not reach into a TorchScript graph
+            model.half()
+        elif self.dtype == torch.bfloat16:
+            model.bfloat16()
+        return model
 
     @torch.no_grad()
     def detect_person_bbox(self, frame_rgb):
@@ -203,13 +227,17 @@ def cache_file(video, cfg: PoseConfig, precision=None):
 
 def find_cache(video, cfg: PoseConfig):
     """An existing cache for this video, model size and stride: the configured precision first, else any other
-    (the keypoints of the precisions agree closely). None if there is none or cfg.force_recompute."""
+    (the keypoints of the precisions agree closely); failing that, a cache at a finer stride that divides this one.
+    None if there is none or cfg.force_recompute."""
     if cfg.force_recompute:
         return None
-    for p in [cfg.precision] + [p for p in ("fp32", "fp16", "bf16") if p != cfg.precision]:
-        path = cache_file(video, cfg, p)
-        if path.exists():
-            return path
+    # this stride first, then any finer stride that divides it (extract_pose_sequence keeps every frame_stride-th)
+    for stride in [cfg.frame_stride] + [s for s in range(cfg.frame_stride - 1, 0, -1) if cfg.frame_stride % s == 0]:
+        c = dataclasses.replace(cfg, frame_stride=stride)
+        for p in [cfg.precision] + [p for p in ("fp32", "fp16", "bf16") if p != cfg.precision]:
+            path = cache_file(video, c, p)
+            if path.exists():
+                return path
     return None
 
 
@@ -248,8 +276,9 @@ def extract_pose_sequence(video, cfg: PoseConfig = None, estimator: PoseEstimato
     cached = find_cache(video, cfg)
     if cached is not None:
         d = np.load(cached)
-        print(f"Loaded cached keypoints: {cached.name}")
-        return {k: d[k] for k in d.files}
+        keep = d["frame_ids"] % cfg.frame_stride == 0           # a finer-stride cache: every frame_stride-th frame
+        print(f"Loaded cached keypoints: {cached.name}" + ("" if keep.all() else f" (stride {cfg.frame_stride} from a finer cache)"))
+        return {k: d[k][keep] for k in d.files}
     cache = cache_file(video, cfg)
     est = estimator or PoseEstimator(cfg)
     frames = _background(((i, f) for i, f in video.iter_frames() if i % cfg.frame_stride == 0), cfg.prefetch)
@@ -300,6 +329,54 @@ def run_pose(paths, cfg: PoseConfig = None):
     return out
 
 
+def refine_poses(loaded, frames, cfg: PoseConfig):
+    """Re-estimate only some frames with another (larger, slower) model and merge them into the pose sequences.
+
+    loaded: [(Video, pose dict)] from run_pose; frames: {posix video path: frame indices}; cfg: the model to use. Frames
+    the sequence does not have yet (stride gaps) are added. Results are kept in cache/..._frames_<precision>.npz, which
+    grows as more frames are asked for; a complete cache of the model is used if there is one."""
+    est, out = None, []
+    cfg = dataclasses.replace(cfg, frame_stride=1)
+    for video, pose in loaded:
+        want = np.array(sorted({int(f) for f in frames.get(video.path.as_posix(), ()) if 0 <= f < video.frame_count}), int)
+        if not len(want):
+            out.append((video, pose))
+            continue
+        full, part = find_cache(video, cfg), cache_file(video, cfg)
+        part = part.with_name(part.name.replace(f"_sapiens{cfg.model_size}_s1", f"_sapiens{cfg.model_size}_frames"))
+        src = full or (part if part.exists() else None)
+        new = {k: v for k, v in np.load(src).items()} if src else None
+        todo = want if new is None else np.setdiff1d(want, new["frame_ids"])
+        if len(todo) and full is None:
+            est = est or PoseEstimator(cfg)
+            rows = []
+            for run in np.split(todo, np.nonzero(np.diff(todo) > 1)[0] + 1):
+                for i, f in tqdm(video.iter_frames(int(run[0]), int(run[-1]) + 1), total=len(run),
+                                 desc=f"Sapiens {cfg.model_size} on {video.path.name}"):
+                    rows.append((i, *est(f)))
+            if rows:
+                got = {k: np.stack(v) for k, v in zip(("frame_ids", "keypoints", "scores", "found"), zip(*rows))}
+                new = got if new is None else _merge_poses(new, got)
+                part.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(part, **new)
+        if new is not None:
+            sel = np.isin(new["frame_ids"], want)
+            print(f"{video.path.name}: {int(sel.sum())} frames from Sapiens {cfg.model_size}")
+            pose = _merge_poses(pose, {k: new[k][sel] for k in new})
+        out.append((video, pose))
+    if est is not None:
+        del est
+        torch.cuda.empty_cache()
+    return out
+
+
+def _merge_poses(old, new):
+    """Both pose sequences in frame order; `new` wins where they share a frame."""
+    keep = ~np.isin(old["frame_ids"], new["frame_ids"])
+    order = np.argsort(np.concatenate([old["frame_ids"][keep], new["frame_ids"]]))
+    return {k: np.concatenate([old[k][keep], new[k]])[order] for k in ("frame_ids", "keypoints", "scores", "found")}
+
+
 def _pt(p):
     return (int(round(float(p[0]))), int(round(float(p[1]))))
 
@@ -336,7 +413,7 @@ def render_pose_video(video, pose, out_path, thr=0.3):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("videos", nargs="+")
-    ap.add_argument("--model-size", default=PoseConfig.model_size, choices=["0.3b", "0.6b", "1b", "2b"])
+    ap.add_argument("--model-size", default=PoseConfig.model_size, choices=["0.3b", "0.6b", "1b", "2b", *sapiens2.SIZES])
     ap.add_argument("--precision", default=PoseConfig.precision, choices=["fp32", "fp16", "bf16"])
     ap.add_argument("--stride", type=int, default=PoseConfig.frame_stride, help="process every Nth frame")
     ap.add_argument("--force", action="store_true", help="ignore the cache")

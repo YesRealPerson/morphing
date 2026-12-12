@@ -4,6 +4,7 @@ torchvision
 opencv-python
 numpy
 huggingface_hub
+transformers>=5.10  # only for Sapiens2 (the "v2-..." model sizes)
 matplotlib
 tqdm
 imageio

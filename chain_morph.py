@@ -15,10 +15,10 @@ import json
 from pathlib import Path
 
 from chain_matching import chain_output_dir, short_name
-from mls_morph import _FixedSizeWriter, prepare_morph, render_morph
+from mls_morph import _FixedSizeWriter, add_edge_args, prepare_morph, render_morph
 from morph_plan import MorphConfig, Pair
 from video_io import open_writer
-from video_pose import PoseConfig, oriented, run_pose
+from video_pose import PoseConfig, oriented, refine_poses, run_pose, swap_arms
 
 
 class _ClipTap:
@@ -63,6 +63,17 @@ def chain_layout(chain, videos, context=None):
     return out
 
 
+def blend_frames(chain, margin=15):
+    """{video: frame indices} in and up to `margin` frames around the morphs: the ones whose keypoints shape them."""
+    s = chain["settings"]
+    n = (s["overlap"] - 1) * s["frame_stride"] + 1
+    out = {}
+    for c in chain["cuts"]:
+        for v, start in ((c["video_a"], c["start_a"]["frame"]), (c["video_b"], c["start_b"]["frame"])):
+            out.setdefault(v, set()).update(range(start - margin, start + n + margin))
+    return out
+
+
 def morph_chain(videos, poses, chain, cfg: MorphConfig, out_path, context=None, clip_sec=3.0):
     """Render the chain. videos/poses: {posix path: Video / pose dict} for every video in it, already flipped
     (video_pose.oriented) where chain["mirrored"] says so."""
@@ -87,7 +98,8 @@ def morph_chain(videos, poses, chain, cfg: MorphConfig, out_path, context=None, 
                 na, nb = (short_name(Path(k).stem, 24) + (" mirrored" if getattr(videos[k], "mirrored", False) else "")
                           for k in (ka, kb))
                 print(f"--- cut {k}/{len(layout)}: {na} {c['start_a']['time']:.2f}s -> {nb} {c['start_b']['time']:.2f}s ---")
-                plan, hd = prepare_morph(Pair(videos[ka], poses[ka], videos[kb], poses[kb], frame_stride=stride),
+                pose_a = swap_arms(poses[ka]) if c.get("swap_arms") else poses[ka]      # set by hand in chain.json
+                plan, hd = prepare_morph(Pair(videos[ka], pose_a, videos[kb], poses[kb], frame_stride=stride),
                                          c["start_a"]["frame"], c["start_b"]["frame"], cfg, overlap,
                                          (na, nb, f"{na}->{nb}"))
                 render_morph(plan, hd, writer, None, 0, a_from=a_from, b_until=b_until)
@@ -121,21 +133,31 @@ def main(argv=None):
                     help="fraction of the blend the colours switch over (1 = linear over the whole blend)")
     ap.add_argument("--dissolve-bands", type=int, default=MorphConfig.dissolve_bands,
                     help="pyramid bands of the dissolve (1 = single band)")
+    ap.add_argument("--seg-model-size", default=MorphConfig.seg_model_size,
+                    help="Sapiens segmentation size; v2-<size> for Sapiens2")
+    ap.add_argument("--no-labels", action="store_true", help="do not write the video names on the frames")
+    ap.add_argument("--suffix", default="", help="added to the output file names")
+    ap.add_argument("--refine-pose", default=None, metavar="SIZE",
+                    help="re-estimate the keypoints around each morph with this Sapiens size, e.g. v2-5b; the cuts stay")
+    edge = add_edge_args(ap)
     args = ap.parse_args(argv)
     out_dir = chain_output_dir(args.videos, name=args.name)
     chain = json.loads(Path(args.chain or out_dir / "chain.json").read_text())
     s = chain["settings"]
     loaded = run_pose(chain["videos"], PoseConfig(model_size=s["model_size"], frame_stride=s["frame_stride"]))
+    if args.refine_pose:
+        loaded = refine_poses(loaded, blend_frames(chain), PoseConfig(model_size=args.refine_pose))
     mirrored = chain.get("mirrored", {})
     loaded = [oriented(v, p, mirrored.get(Path(v.path).as_posix(), False)) for v, p in loaded]
     videos = {Path(v.path).as_posix(): v for v, _ in loaded}
     poses = {Path(v.path).as_posix(): p for v, p in loaded}
-    cfg = MorphConfig(output=args.output, seg_handles=args.seg_handles, background_mode=args.background,
+    cfg = MorphConfig(**{name: getattr(args, name) for name in edge}, label_segments=not args.no_labels,
+                      output=args.output, seg_handles=args.seg_handles, background_mode=args.background,
                       align_cameras=args.align_cameras, use_arm_layers=not args.no_arm_layers,
                       flow_align=not args.no_flow, dissolve_window=args.dissolve_window,
-                      dissolve_bands=args.dissolve_bands)
+                      dissolve_bands=args.dissolve_bands, seg_model_size=args.seg_model_size)
     ctx = None if args.context is None else int(round(args.context * loaded[0][0].fps))
-    morph_chain(videos, poses, chain, cfg, out_dir / "chain_mls_morph.mp4", ctx, args.clip)
+    morph_chain(videos, poses, chain, cfg, out_dir / f"chain_mls_morph{args.suffix}.mp4", ctx, args.clip)
 
 
 if __name__ == "__main__":

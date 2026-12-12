@@ -7,11 +7,12 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
+import sapiens2
 import sapiens_seg as ss
 from morph_plan import (LINE_IDX, LINE_NAMES, MorphConfig, keypoint_track, prepare, select_lines, smooth,
                         to_output_coords)
 from sapiens_seg_classes import GOLIATH_SEG_CLASSES, GOLIATH_SEG_PALETTE
-from video_pose import GOLIATH_BODY
+from video_pose import GOLIATH_BODY, MATCH_IDS
 
 SEG_ID = {name: i for i, name in enumerate(GOLIATH_SEG_CLASSES)}
 HAND_IDS = [SEG_ID["Left_Hand"], SEG_ID["Right_Hand"]]
@@ -28,25 +29,142 @@ _seg_models = {}
 def get_seg_model(size, device=None):
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     if (size, device) not in _seg_models:
-        _seg_models[(size, device)] = ss.load_seg_model(ss.resolve_checkpoint(size, None), torch.device(device))
+        if sapiens2.is_v2(size):
+            dtype = torch.float16 if device == "cuda" else torch.float32
+            _seg_models[(size, device)] = sapiens2.load("seg", size, device, dtype)
+        else:
+            _seg_models[(size, device)] = ss.load_seg_model(ss.resolve_checkpoint(size, None), torch.device(device))
     return _seg_models[(size, device)], torch.device(device)
+
+
+def _person_mask(rgb, pts):
+    """Mask R-CNN mask (H, W) bool of the person containing the most of the keypoints pts, or None."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if ("maskrcnn", device) not in _seg_models:
+        from torchvision.models.detection import MaskRCNN_ResNet50_FPN_V2_Weights, maskrcnn_resnet50_fpn_v2
+        _seg_models["maskrcnn", device] = maskrcnn_resnet50_fpn_v2(
+            weights=MaskRCNN_ResNet50_FPN_V2_Weights.DEFAULT).to(device).eval()
+    with torch.inference_mode():
+        x = torch.from_numpy(np.ascontiguousarray(rgb)).to(device).permute(2, 0, 1).float() / 255
+        o = _seg_models["maskrcnn", device]([x])[0]
+        masks = (o["masks"][(o["labels"] == 1) & (o["scores"] > 0.5), 0] > 0.5).cpu().numpy()
+    if not len(masks):
+        return None
+    cover = [_coverage(m, pts) for m in masks]
+    return masks[int(np.argmax(cover))] if max(cover) >= 0.5 else None
+
+
+def _coverage(mask, pts):
+    """Fraction of the points (m, 2) that lie on the mask."""
+    H, W = mask.shape
+    q = np.clip(np.rint(pts).astype(int), 0, [W - 1, H - 1])
+    return float((mask[q[:, 1], q[:, 0]] != 0).mean()) if len(q) else 1.0
+
+
+def _fill_labels(labels, mask, kp):
+    """Label map with the holes inside the person `mask` filled as clothing: lower where a leg is the nearest bone,
+    else upper. Regions that do not touch the mask (other objects taken for a body part) are removed."""
+    out = labels.copy()
+    ys, xs = np.nonzero(mask & (labels == 0))
+    if len(ys):
+        c = np.stack([xs, ys], 1).astype(np.float32)
+
+        def dist(bones):
+            best = np.full(len(c), np.inf, np.float32)
+            for s, e in bones:
+                p, v = kp_point(kp, s).astype(np.float32), (kp_point(kp, e) - kp_point(kp, s)).astype(np.float32)
+                u = np.clip((c - p) @ v / max(float(v @ v), 1e-6), 0, 1)
+                best = np.minimum(best, np.linalg.norm(c - p - u[:, None] * v, axis=1))
+            return best
+
+        sides = ("left", "right")
+        legs = [(f"{s}_{i}", f"{s}_{j}") for s in sides for i, j in (("hip", "knee"), ("knee", "ankle"))]
+        upper = [(f"{s}_{i}", f"{s}_{j}") for s in sides for i, j in (("shoulder", "elbow"), ("elbow", "wrist"))]
+        upper += [("neck", ("left_hip", "right_hip")), ("left_shoulder", "right_shoulder")]
+        out[ys, xs] = np.where(dist(legs) < dist(upper), SEG_ID["Lower_Clothing"], SEG_ID["Upper_Clothing"])
+    _, cc = cv2.connectedComponents((out != 0).astype(np.uint8))
+    out[~np.isin(cc, np.unique(cc[mask]))] = 0
+    return out
+
+
+def _smooth_masks(labels, images, radius):
+    """Label maps {frame: (H, W)} whose person mask is the weighted majority over the frames up to `radius` away, each
+    moved onto the frame along the optical flow. Added pixels take the nearest label."""
+    ids = sorted(labels)
+    ys, xs = np.nonzero(np.any([labels[f] != 0 for f in ids], axis=0))
+    if not len(ys):
+        return labels
+    H, W = labels[ids[0]].shape
+    win = np.s_[max(0, ys.min() - 60):min(H, ys.max() + 61), max(0, xs.min() - 60):min(W, xs.max() + 61)]
+    grey = {f: cv2.cvtColor(np.ascontiguousarray(images[f][win]), cv2.COLOR_RGB2GRAY) for f in ids}
+    person = {f: (labels[f][win] != 0).astype(np.float32) for f in ids}
+    h, w = grey[ids[0]].shape
+    grid = np.stack(np.meshgrid(np.arange(w), np.arange(h)), -1).astype(np.float32)
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    out = {}
+    for f in ids:
+        total, weight = person[f].copy(), 1.0
+        for g in ids:
+            if g == f or abs(g - f) > radius:
+                continue
+            c = 1 - abs(g - f) / (radius + 1)
+            total += c * cv2.remap(person[g], grid + dis.calc(grey[f], grey[g], None), None, cv2.INTER_LINEAR)
+            weight += c
+        keep = cv2.GaussianBlur(total / weight, (0, 0), 1.5) > 0.5
+        lab = labels[f][win]
+        _, near = cv2.distanceTransformWithLabels((lab == 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                                  labelType=cv2.DIST_LABEL_PIXEL)
+        lut = np.zeros(near.max() + 1, np.uint8)
+        lut[near[lab != 0]] = lab[lab != 0]
+        out[f] = np.zeros_like(labels[f])
+        out[f][win] = np.where(keep, lut[near], 0)
+    return out
 
 
 def segment_frames(video, pose, frames, cfg: MorphConfig):
     """{frame index: (H, W) uint8 Goliath label map}. Only a 3:4 box around the subject's keypoints, enlarged by
-    seg_box_padding, is segmented (the model needs context: tight boxes lose patterned clothing)."""
+    seg_box_padding, is segmented (the model needs context: tight boxes lose patterned clothing).
+
+    Sapiens can still label whole garments background (white on white, black on black). If in any frame it covers
+    less than seg_fill_below of the confident body keypoints, the holes are filled from a Mask R-CNN person mask, in
+    every frame so that the silhouette does not switch between the two models."""
     model, device = get_seg_model(cfg.seg_model_size)
     ids = pose["frame_ids"]
-    out = {}
-    for idx, rgb in tqdm(sorted(video.get_frames(frames).items()), desc=f"Segmenting {video.path.name}"):
+    out, body, span = {}, {}, {}
+    images = video.get_frames(frames)
+    for idx in images:
         i = int(np.argmin(np.abs(ids - idx)))
         k = pose["keypoints"][i][pose["scores"][i] >= cfg.conf_threshold]
-        (x1, y1), (x2, y2) = k.min(0), k.max(0)
+        span[idx] = np.concatenate([k.min(0), k.max(0)])
+    if cfg.seg_box == "fixed":                                   # one box around the subject in all the frames
+        s = np.array(list(span.values()))
+        span = dict.fromkeys(span, np.concatenate([s[:, :2].min(0), s[:, 2:].max(0)]))
+    for idx, rgb in tqdm(sorted(images.items()), desc=f"Segmenting {video.path.name}"):
+        i = int(np.argmin(np.abs(ids - idx)))
+        kp, ok = pose["keypoints"][i], pose["scores"][i] >= cfg.conf_threshold
+        x1, y1, x2, y2 = span[idx]
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
         h = max((y2 - y1), (x2 - x1) / 0.75) * cfg.seg_box_padding
         w = 0.75 * h
         out[idx], _ = ss.segment_image(model, rgb, device, [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2])
-    return out
+        body[idx] = kp, kp[MATCH_IDS][ok[MATCH_IDS]]
+    worst = min(_coverage(out[f], body[f][1]) for f in out)
+    if worst < cfg.seg_fill_below:
+        filled = 0
+        for f, rgb in images.items():
+            mask = _person_mask(rgb, body[f][1])
+            if mask is not None:
+                out[f] = _fill_labels(out[f], mask, body[f][0])
+                filled += 1
+        print(f"Segmentation of {video.path.name} covers only {worst:.0%} of the body keypoints in its worst frame: "
+              f"filled from Mask R-CNN in {filled}/{len(out)} frames")
+    if pose.get("arms_swapped", False):                          # video_pose.swap_arms
+        lut = np.arange(256, dtype=np.uint8)
+        for part in ("Hand", "Lower_Arm", "Upper_Arm"):
+            left, right = SEG_ID[f"Left_{part}"], SEG_ID[f"Right_{part}"]
+            lut[left], lut[right] = right, left
+        out = {f: lut[labels] for f, labels in out.items()}
+    return _smooth_masks(out, images, cfg.seg_smooth_mask) if cfg.seg_smooth_mask > 0 else out
 
 
 def seg_overlay(frame, labels, opacity=0.55):
@@ -577,7 +695,18 @@ def arm_mask(labels, elbow, wrist, tip, cfg):
     cv2.line(cap, pt(wrist), pt(tip), 1, 2 * rh + 1)
     cv2.circle(cap, pt(wrist), rh, 1, -1); cv2.circle(cap, pt(tip), rh, 1, -1)
     hand = cap.astype(bool) & np.isin(labels, HAND_IDS)
-    return ((arm | hand) * 255).astype(np.uint8)
+    out = arm | hand
+    # Fingers labelled something else (clothing, when filled from Mask R-CNN) would stay behind with the body: small
+    # pieces around the hand that are cut off from the rest of the person by the arm belong to it.
+    grow = lambda m: cv2.dilate(m.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    n_cc, cc, stats, _ = cv2.connectedComponentsWithStats(((labels != 0) & ~grow(out)).astype(np.uint8))
+    for c in range(1, n_cc):
+        piece = cc == c
+        if stats[c, cv2.CC_STAT_AREA] < 0.5 * out.sum() and (piece & cap.astype(bool)).sum() > 0.5 * piece.sum():
+            out |= grow(piece) & (labels != 0)
+    if n_cc > 1:
+        out |= grow(out) & cap.astype(bool) & (labels != 0) & ~grow(cc == 1 + np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return (out * 255).astype(np.uint8)
 
 
 # ---------------- all handles for a plan ----------------
